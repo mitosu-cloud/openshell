@@ -53,7 +53,7 @@ pub fn configuration_provider() -> Arc<CryptoProvider> {
     }
 }
 
-/// Restrict the selected provider to the managed gateway's hybrid group and signature scheme.
+/// Require the managed gateway's hybrid group, record cipher and signature scheme.
 pub fn gateway_provider() -> Result<Arc<CryptoProvider>, rustls::Error> {
     let mut provider = (*configuration_provider()).clone();
     provider
@@ -62,6 +62,14 @@ pub fn gateway_provider() -> Result<Arc<CryptoProvider>, rustls::Error> {
     if provider.kx_groups.is_empty() {
         return Err(rustls::Error::General(
             "gateway TLS requires X25519MLKEM768".into(),
+        ));
+    }
+    provider
+        .cipher_suites
+        .retain(|suite| suite.suite() == rustls::CipherSuite::TLS13_AES_256_GCM_SHA384);
+    if provider.cipher_suites.is_empty() {
+        return Err(rustls::Error::General(
+            "gateway TLS requires AES-256-GCM with SHA-384".into(),
         ));
     }
     let schemes = provider.signature_verification_algorithms.mapping;

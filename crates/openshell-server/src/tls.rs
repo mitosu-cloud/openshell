@@ -564,6 +564,11 @@ mod tests {
         listener.reload().unwrap();
         let current = listener.config.load_full();
         let provider = current.crypto_provider();
+        assert_eq!(provider.cipher_suites.len(), 1);
+        assert_eq!(
+            provider.cipher_suites[0].suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
         assert_eq!(provider.kx_groups.len(), 1);
         assert_eq!(
             provider.kx_groups[0].name(),

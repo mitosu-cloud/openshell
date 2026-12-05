@@ -169,6 +169,9 @@ mod tests {
     use super::*;
     use crate::proto::{HealthRequest, open_shell_client::OpenShellClient};
     use openshell_crypto::pki;
+    use rustls::crypto::aws_lc_rs::cipher_suite::{
+        TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384,
+    };
     use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
     use tokio::net::TcpListener;
     use tonic::codegen::{Bytes, http};
@@ -185,14 +188,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ca_path = dir.path().join("ca.pem");
         std::fs::write(&ca_path, ca.pem()).unwrap();
-        for (group, name, alpn, accepted) in [
-            (X25519MLKEM768, "supervisor-gateway.test", true, true),
-            (X25519, "supervisor-gateway.test", true, false),
-            (X25519MLKEM768, "wrong-name.test", true, false),
-            (X25519MLKEM768, "supervisor-gateway.test", false, false),
+        let name = "supervisor-gateway.test";
+        let aes256 = TLS13_AES_256_GCM_SHA384;
+        for (group, cipher, name, alpn, accepted) in [
+            (X25519MLKEM768, aes256, name, true, true),
+            (X25519MLKEM768, TLS13_AES_128_GCM_SHA256, name, true, false),
+            (X25519, aes256, name, true, false),
+            (X25519MLKEM768, aes256, "wrong-name.test", true, false),
+            (X25519MLKEM768, aes256, name, false, false),
         ] {
             let mut provider = rustls::crypto::aws_lc_rs::default_provider();
             provider.kx_groups = vec![group];
+            provider.cipher_suites = vec![cipher];
             let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
@@ -220,6 +227,15 @@ mod tests {
                     return;
                 }
                 let session = session.unwrap();
+                assert_eq!(
+                    session
+                        .get_ref()
+                        .1
+                        .negotiated_cipher_suite()
+                        .unwrap()
+                        .suite(),
+                    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                );
                 assert_eq!(
                     session
                         .get_ref()
