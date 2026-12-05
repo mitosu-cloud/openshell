@@ -86,6 +86,27 @@ pub fn gateway_provider() -> Result<Arc<CryptoProvider>, rustls::Error> {
 
 /// Check the public key and signature algorithms of a managed gateway certificate.
 pub fn check_gateway_certificate(der: &[u8]) -> Result<(), rustls::Error> {
+    managed_certificate(der).map(|_| ())
+}
+
+/// A managed trust anchor must be authorized to issue certificates.
+pub fn check_gateway_ca(der: &[u8]) -> Result<(), rustls::Error> {
+    let cert = managed_certificate(der)?;
+    if !cert.is_ca()
+        || !cert
+            .key_usage()
+            .is_ok_and(|usage| usage.is_none_or(|usage| usage.value.key_cert_sign()))
+    {
+        return Err(rustls::Error::General(
+            "expected a certificate-signing ML-DSA-87 CA".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn managed_certificate(
+    der: &[u8],
+) -> Result<x509_parser::certificate::X509Certificate<'_>, rustls::Error> {
     let invalid = || rustls::Error::General("expected an ML-DSA-87 gateway certificate".into());
     let (tail, cert) = x509_parser::parse_x509_certificate(der).map_err(|_| invalid())?;
     let algorithm = &cert.public_key().algorithm;
@@ -97,7 +118,7 @@ pub fn check_gateway_certificate(der: &[u8]) -> Result<(), rustls::Error> {
     {
         return Err(invalid());
     }
-    Ok(())
+    Ok(cert)
 }
 
 /// Client builder using the same provider as key loading and custom verifiers.

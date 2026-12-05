@@ -409,7 +409,7 @@ fn build_server_config(files: &TlsConfig) -> Result<Arc<ServerConfig>> {
         let mut root_store = rustls::RootCertStore::empty();
         for cert in ca_certs {
             if files.require_post_quantum {
-                openshell_crypto::tls::check_gateway_certificate(&cert)
+                openshell_crypto::tls::check_gateway_ca(&cert)
                     .map_err(|e| Error::tls(e.to_string()))?;
             }
             root_store

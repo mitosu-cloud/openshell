@@ -4,7 +4,7 @@
 
 use hyper_util::rt::TokioIo;
 use miette::{IntoDiagnostic, Result, WrapErr};
-use openshell_crypto::tls::{check_gateway_certificate, gateway_provider};
+use openshell_crypto::tls::{check_gateway_ca, check_gateway_certificate, gateway_provider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use std::{io, net::IpAddr, path::Path, sync::Arc, time::Duration};
 use tokio::net::TcpStream;
@@ -21,11 +21,14 @@ fn transport(endpoint: Endpoint) -> Endpoint {
         .http2_adaptive_window(true)
 }
 
-fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+fn certificates(
+    pem: &[u8],
+    check: fn(&[u8]) -> Result<(), rustls::Error>,
+) -> Result<Vec<CertificateDer<'static>>> {
     let mut certificates = Vec::new();
     for der in CertificateDer::pem_slice_iter(pem) {
         let der = der.into_diagnostic()?;
-        check_gateway_certificate(&der).into_diagnostic()?;
+        check(&der).into_diagnostic()?;
         certificates.push(der);
     }
     if certificates.is_empty() {
@@ -40,9 +43,16 @@ pub fn client_config(
     client_identity: Option<(&[u8], &[u8])>,
 ) -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
-    for cert in certificates(ca_pem)? {
+    for cert in certificates(ca_pem, check_gateway_ca)? {
         roots.add(cert).into_diagnostic()?;
     }
+    config_with_roots(roots, client_identity)
+}
+
+fn config_with_roots(
+    roots: rustls::RootCertStore,
+    client_identity: Option<(&[u8], &[u8])>,
+) -> Result<rustls::ClientConfig> {
     let builder =
         rustls::ClientConfig::builder_with_provider(gateway_provider().into_diagnostic()?)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -51,7 +61,7 @@ pub fn client_config(
     let config = if let Some((cert_pem, key_pem)) = client_identity {
         builder
             .with_client_auth_cert(
-                certificates(cert_pem)?,
+                certificates(cert_pem, check_gateway_certificate)?,
                 PrivateKeyDer::from_pem_slice(key_pem).into_diagnostic()?,
             )
             .into_diagnostic()?
@@ -68,6 +78,33 @@ pub async fn connect_tls(
     tls_name: Option<&str>,
     ca_pem: &[u8],
     client_identity: Option<(&[u8], &[u8])>,
+) -> Result<Channel> {
+    connect_configured(endpoint, tls_name, client_config(ca_pem, client_identity)?).await
+}
+
+/// Connect using ML-DSA-87 authorities from the caller's platform trust store.
+pub async fn connect_tls_with_platform_roots(
+    endpoint: &str,
+    certificates: impl IntoIterator<Item = CertificateDer<'static>>,
+) -> Result<Channel> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in certificates {
+        if check_gateway_ca(&cert).is_ok() {
+            roots.add(cert).into_diagnostic()?;
+        }
+    }
+    if roots.is_empty() {
+        return Err(miette::miette!(
+            "no trusted ML-DSA-87 service CA in the platform trust store"
+        ));
+    }
+    connect_configured(endpoint, None, config_with_roots(roots, None)?).await
+}
+
+async fn connect_configured(
+    endpoint: &str,
+    tls_name: Option<&str>,
+    mut config: rustls::ClientConfig,
 ) -> Result<Channel> {
     let origin: Uri = endpoint
         .parse()
@@ -93,7 +130,6 @@ pub async fn connect_tls(
     )
     .into_diagnostic()
     .wrap_err("invalid gateway TLS name")?;
-    let mut config = client_config(ca_pem, client_identity)?;
     config.alpn_protocols = vec![b"h2".to_vec()];
     let connector = TlsConnector::from(Arc::new(config));
     // The custom connector owns TLS. Keep the HTTPS authority on every HTTP/2 request.
@@ -185,6 +221,7 @@ mod tests {
         let key = pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).unwrap();
         let params = rcgen::CertificateParams::new(vec!["supervisor-gateway.test".into()]).unwrap();
         let cert = pki::signed_by(params, &key, &ca, &ca_key).unwrap();
+        assert!(client_config(cert.pem().as_bytes(), None).is_err());
         let dir = tempfile::tempdir().unwrap();
         let ca_path = dir.path().join("ca.pem");
         std::fs::write(&ca_path, ca.pem()).unwrap();
@@ -313,6 +350,6 @@ mod tests {
         assert!(!local_endpoint("http://gateway.test"));
         assert!(!local_endpoint("unix:relative.sock"));
         let classic = pki::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        assert!(certificates(classic.cert.pem().as_bytes()).is_err());
+        assert!(certificates(classic.cert.pem().as_bytes(), check_gateway_certificate).is_err());
     }
 }
