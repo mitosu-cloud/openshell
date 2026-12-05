@@ -970,10 +970,13 @@ async fn handle_shell_connect(
             }
         }
     };
-    if let Err(err) = validate_ssh_session_response(&session) {
-        app.status_text = format!("gateway returned invalid SSH session response: {err}");
-        return Ok(());
-    }
+    let host_pin = match validate_ssh_session_response(&session) {
+        Ok(pin) => pin,
+        Err(err) => {
+            app.status_text = format!("gateway returned invalid SSH session response: {err}");
+            return Ok(());
+        }
+    };
 
     // Step 3: Resolve gateway address (handle loopback override).
     #[allow(clippy::cast_possible_truncation)]
@@ -1005,7 +1008,7 @@ async fn handle_shell_connect(
     // Step 5: Build the SSH command.
     let mut command = std::process::Command::new("ssh");
     command
-        .args(sandbox_ssh_args(&proxy_command, "ERROR"))
+        .args(sandbox_ssh_args(&proxy_command, "ERROR", &host_pin))
         .arg("-tt")
         .arg("-o")
         .arg("RequestTTY=force")
@@ -1101,10 +1104,13 @@ async fn handle_exec_command(
             }
         }
     };
-    if let Err(err) = validate_ssh_session_response(&session) {
-        app.status_text = format!("exec: gateway returned invalid SSH session response: {err}");
-        return Ok(());
-    }
+    let host_pin = match validate_ssh_session_response(&session) {
+        Ok(pin) => pin,
+        Err(err) => {
+            app.status_text = format!("exec: gateway returned invalid SSH session response: {err}");
+            return Ok(());
+        }
+    };
 
     // Step 2: Resolve gateway and build ProxyCommand (same as handle_shell_connect).
     #[allow(clippy::cast_possible_truncation)]
@@ -1138,7 +1144,7 @@ async fn handle_exec_command(
     // remote shell parses it correctly.
     let command_str = build_exec_command(command);
     let mut ssh = std::process::Command::new("ssh");
-    ssh.args(sandbox_ssh_args(&proxy_command, "ERROR"))
+    ssh.args(sandbox_ssh_args(&proxy_command, "ERROR", &host_pin))
         .arg("-tt")
         .arg("-o")
         .arg("RequestTTY=force")
@@ -1557,12 +1563,15 @@ async fn start_port_forwards(
             }
         }
     };
-    if let Err(err) = validate_ssh_session_response(&session) {
-        warnings.push(format!(
-            "gateway returned invalid SSH session response for forwards: {err}"
-        ));
-        return warnings;
-    }
+    let host_pin = match validate_ssh_session_response(&session) {
+        Ok(pin) => pin,
+        Err(err) => {
+            warnings.push(format!(
+                "gateway returned invalid SSH session response for forwards: {err}"
+            ));
+            return warnings;
+        }
+    };
 
     // Resolve gateway address.
     #[allow(clippy::cast_possible_truncation)]
@@ -1600,7 +1609,7 @@ async fn start_port_forwards(
 
         let mut command = std::process::Command::new("ssh");
         command
-            .args(sandbox_ssh_args(&proxy_command, "ERROR"))
+            .args(sandbox_ssh_args(&proxy_command, "ERROR", &host_pin))
             .arg("-o")
             .arg("ConnectTimeout=15")
             .arg("-N")

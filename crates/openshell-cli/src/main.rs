@@ -3662,7 +3662,8 @@ async fn run_async() -> Result<()> {
                         }
                         SandboxCommands::SshConfig { name } => {
                             let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
-                            run::print_ssh_config(&ctx.name, &name, &cli.workspace);
+                            run::print_ssh_config(endpoint, &ctx.name, &name, &cli.workspace, &tls)
+                                .await?;
                         }
                         SandboxCommands::Provider(command) => match command {
                             SandboxProviderCommands::List {

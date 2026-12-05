@@ -14,7 +14,7 @@ use miette::{IntoDiagnostic, Report, Result, WrapErr};
 use nix::sys::signal::Signal;
 use openshell_core::driver_mounts;
 use openshell_core::forward::{
-    ForwardSpec, build_proxy_command, format_gateway_url, resolve_ssh_gateway, sandbox_ssh_args,
+    ForwardSpec, SandboxHostPin, build_proxy_command, format_gateway_url, resolve_ssh_gateway, sandbox_ssh_args,
     shell_escape, validate_ssh_session_response, write_forward_pid,
 };
 use openshell_core::proto::{
@@ -105,6 +105,7 @@ impl Editor {
 }
 
 struct SshSessionConfig {
+    host_pin: SandboxHostPin,
     proxy_command: String,
     sandbox_id: String,
     sandbox_name: String,
@@ -163,7 +164,7 @@ async fn ssh_session_config(
         }
     };
     let session = response.into_inner();
-    validate_ssh_session_response(&session)
+    let host_pin = validate_ssh_session_response(&session)
         .map_err(|err| miette::miette!("gateway returned invalid SSH session response: {err}"))?;
 
     let exe = std::env::current_exe()
@@ -203,6 +204,7 @@ async fn ssh_session_config(
     );
 
     Ok(SshSessionConfig {
+        host_pin,
         proxy_command,
         sandbox_id: session.sandbox_id.clone(),
         sandbox_name: name.to_string(),
@@ -213,7 +215,7 @@ async fn ssh_session_config(
     })
 }
 
-fn ssh_base_command(proxy_command: &str) -> Command {
+fn ssh_base_command(proxy_command: &str, pin: &SandboxHostPin) -> Command {
     // An explicit environment override wins over the CLI verbosity default.
     let ssh_log_level = std::env::var("OPENSHELL_SSH_LOG_LEVEL").unwrap_or_else(|_| {
         DEFAULT_SSH_LOG_LEVEL
@@ -227,7 +229,7 @@ fn ssh_base_command(proxy_command: &str) -> Command {
     // Nested ProxyCommand processes inherit the effective verbosity too.
     command.env("OPENSHELL_SSH_LOG_LEVEL", &ssh_log_level);
     command
-        .args(sandbox_ssh_args(proxy_command, &ssh_log_level))
+        .args(sandbox_ssh_args(proxy_command, &ssh_log_level, pin))
         // Detect a dead relay within ~45s. The relay rides on a TCP connection
         // that the client has no way to observe silently dropping (gateway
         // restart, supervisor restart, cluster failover), so fall back to
@@ -275,7 +277,7 @@ async fn exec_or_wait(command: Command, replace_process: bool) -> Result<i32> {
 }
 
 fn main_attach_command(session: &SshSessionConfig) -> Command {
-    let mut command = ssh_base_command(&session.proxy_command);
+    let mut command = ssh_base_command(&session.proxy_command, &session.host_pin);
     if session.main_terminal {
         command.arg("-tt").arg("-o").arg("RequestTTY=force");
     } else {
@@ -717,7 +719,7 @@ pub async fn sandbox_connect_editor(
     let workspace_root = discover_workspace_root(&session).await?;
 
     let host_alias = host_alias(name, workspace);
-    install_ssh_config(gateway, name, workspace)?;
+    install_ssh_config(gateway, name, workspace, &session.host_pin)?;
     launch_editor(editor, &host_alias, &workspace_root)?;
     eprintln!(
         "{} Opened {} for sandbox {}",
@@ -746,6 +748,7 @@ pub async fn sandbox_forward(
 
     let mut command = TokioCommand::from(ssh_forward_command(
         &session.proxy_command,
+        &session.host_pin,
         &session.sandbox_id,
         spec,
     ));
@@ -819,8 +822,13 @@ pub async fn sandbox_forward(
 
 /// A forward must stay owned by the process we spawn so it can be reaped or
 /// tracked by PID. User SSH config may otherwise fork it into the background.
-fn ssh_forward_command(proxy_command: &str, sandbox_id: &str, spec: &ForwardSpec) -> Command {
-    let mut command = ssh_base_command(proxy_command);
+fn ssh_forward_command(
+    proxy_command: &str,
+    pin: &SandboxHostPin,
+    sandbox_id: &str,
+    spec: &ForwardSpec,
+) -> Command {
+    let mut command = ssh_base_command(proxy_command, pin);
     command
         .arg("-o")
         .arg("ForkAfterAuthentication=no")
@@ -993,7 +1001,7 @@ async fn sandbox_exec_with_mode(
     }
 
     let session = ssh_session_config(server, name, tls, workspace, None).await?;
-    let mut ssh = ssh_base_command(&session.proxy_command);
+    let mut ssh = ssh_base_command(&session.proxy_command, &session.host_pin);
 
     if tty {
         ssh.arg("-tt")
@@ -1293,7 +1301,7 @@ async fn ssh_tar_upload(
         UploadSource::FileList { .. } => dest_dir.to_string(),
     };
 
-    let ssh = ssh_upload_command(&session.proxy_command);
+    let ssh = ssh_upload_command(&session.proxy_command, &session.host_pin);
     let plan = UploadPlan {
         destination_directory: dest_dir.to_string(),
         expected_destination: expected_destination.map(|(path, kind)| ExpectedDestination {
@@ -1313,8 +1321,8 @@ async fn ssh_tar_upload(
 /// Upload EOF marks a complete archive and the SSH exit status reports
 /// extraction, so the session must stay in the process we spawn. User SSH
 /// config may otherwise fork it into the background.
-fn ssh_upload_command(proxy_command: &str) -> Command {
-    let mut command = ssh_base_command(proxy_command);
+fn ssh_upload_command(proxy_command: &str, pin: &SandboxHostPin) -> Command {
+    let mut command = ssh_base_command(proxy_command, pin);
     command
         .arg("-o")
         .arg("ForkAfterAuthentication=no")
@@ -1577,7 +1585,7 @@ fn file_list_archive_prefix(local_path: &Path) -> Option<PathBuf> {
 /// file or a directory before streaming the tar archive. Stderr is inherited
 /// so the user still sees any diagnostic output from ssh itself.
 async fn ssh_run_capture_stdout(session: &SshSessionConfig, command: &str) -> Result<String> {
-    let mut ssh = ssh_base_command(&session.proxy_command);
+    let mut ssh = ssh_base_command(&session.proxy_command, &session.host_pin);
     ssh.arg("-T")
         .arg("-o")
         .arg("RequestTTY=no")
@@ -1787,7 +1795,7 @@ async fn stream_sandbox_tar(
     tar_cmd: String,
     extract_into: &Path,
 ) -> Result<()> {
-    let mut ssh = ssh_base_command(&session.proxy_command);
+    let mut ssh = ssh_base_command(&session.proxy_command, &session.host_pin);
     ssh.arg("-T")
         .arg("-o")
         .arg("RequestTTY=no")
@@ -2124,7 +2132,7 @@ fn host_alias(name: &str, workspace: &str) -> String {
     format!("openshell-{name}.{workspace}")
 }
 
-fn render_ssh_config(gateway: &str, name: &str, workspace: &str) -> String {
+fn render_ssh_config(gateway: &str, name: &str, workspace: &str, pin: &SandboxHostPin) -> String {
     let exe = std::env::current_exe().expect("failed to resolve OpenShell executable");
     let exe = shell_escape(&exe.to_string_lossy());
 
@@ -2135,8 +2143,9 @@ fn render_ssh_config(gateway: &str, name: &str, workspace: &str) -> String {
         shell_escape(workspace),
     );
     let host_alias = host_alias(name, workspace);
+    let options = pin.ssh_options().join("\n    ");
     format!(
-        "Host {host_alias}\n    User sandbox\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n    GlobalKnownHostsFile /dev/null\n    LogLevel ERROR\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n    ProxyCommand {proxy_cmd}\n"
+        "Host {host_alias}\n    User sandbox\n    {options}\n    LogLevel ERROR\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n    ProxyCommand {proxy_cmd}\n"
     )
 }
 
@@ -2260,7 +2269,12 @@ fn upsert_host_block(contents: &str, alias: &str, block: &str) -> String {
     rendered
 }
 
-pub fn install_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<PathBuf> {
+pub fn install_ssh_config(
+    gateway: &str,
+    name: &str,
+    workspace: &str,
+    pin: &SandboxHostPin,
+) -> Result<PathBuf> {
     let managed_config = openshell_ssh_config_path()?;
     let main_config = user_ssh_config_path()?;
     ensure_openshell_include(&main_config, &managed_config)?;
@@ -2270,7 +2284,7 @@ pub fn install_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<
     }
 
     let alias = host_alias(name, workspace);
-    let block = render_ssh_config(gateway, name, workspace);
+    let block = render_ssh_config(gateway, name, workspace, pin);
     let contents = fs::read_to_string(&managed_config).unwrap_or_default();
     let updated = upsert_host_block(&contents, &alias, &block);
     fs::write(&managed_config, updated)
@@ -2323,12 +2337,36 @@ fn launch_editor_command(
 /// The `ProxyCommand` uses `--gateway-name` so that `ssh-proxy` resolves the
 /// gateway endpoint and TLS certificates from the gateway metadata directory
 /// (`~/.config/openshell/gateways/<name>/mtls/`).
-pub fn print_ssh_config(gateway: &str, name: &str, workspace: &str) {
-    print!("{}", render_ssh_config(gateway, name, workspace));
+pub async fn print_ssh_config(
+    server: &str,
+    gateway: &str,
+    name: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let sandbox = grpc_client(server, tls)
+        .await?
+        .get_sandbox(with_owner_hint(GetSandboxRequest {
+            name: name.to_owned(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_owned(),
+            )),
+        }))
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .sandbox
+        .ok_or_else(|| miette::miette!("sandbox not found"))?;
+    let pin = SandboxHostPin::parse(&sandbox.host_key_fingerprint).into_diagnostic()?;
+    print!("{}", render_ssh_config(gateway, name, workspace, &pin));
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    fn test_pin() -> SandboxHostPin {
+        SandboxHostPin::parse("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap()
+    }
 
     #[test]
     fn ssh_verbosity_reaches_nested_proxy_commands_and_respects_override() {
@@ -2340,7 +2378,7 @@ mod tests {
             environment.run(|| {
                 set_default_ssh_log_level("DEBUG");
                 let expected = override_level.unwrap_or("DEBUG");
-                let command = ssh_base_command("openshell ssh-tunnel");
+                let command = ssh_base_command("openshell ssh-tunnel", &test_pin());
                 assert!(
                     command
                         .get_args()
@@ -2546,6 +2584,7 @@ mod tests {
                     async move {
                         if setup {
                             let session = SshSessionConfig {
+                                host_pin: test_pin(),
                                 proxy_command: String::new(),
                                 sandbox_id: String::new(),
                                 sandbox_name: String::new(),
@@ -2761,8 +2800,9 @@ mod tests {
                 let user_config = ssh_dir.join("config");
                 fs::write(&user_config, "Host personal\n    HostName example.com\n").unwrap();
 
-                let managed_path = install_ssh_config("openshell", "demo", "default").unwrap();
-                install_ssh_config("openshell", "demo", "default").unwrap();
+                let managed_path =
+                    install_ssh_config("openshell", "demo", "default", &test_pin()).unwrap();
+                install_ssh_config("openshell", "demo", "default", &test_pin()).unwrap();
 
                 let main_contents = fs::read_to_string(&user_config).unwrap();
                 assert!(main_contents.contains("Host personal"));
@@ -2785,7 +2825,7 @@ mod tests {
 
     #[test]
     fn render_ssh_config_includes_workspace_in_proxy_command() {
-        let config = render_ssh_config("my-gw", "demo", "beta");
+        let config = render_ssh_config("my-gw", "demo", "beta", &test_pin());
         assert!(
             config.contains("Host openshell-demo.beta"),
             "host alias should be workspace-qualified: {config}"
@@ -2794,6 +2834,38 @@ mod tests {
             config.contains("--workspace beta"),
             "ProxyCommand should include --workspace: {config}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exported_host_config_uses_only_the_gateway_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        fs::write(&path, render_ssh_config("gw", "demo", "beta", &test_pin())).unwrap();
+        let output = Command::new("ssh")
+            .arg("-F")
+            .arg(path)
+            .args(["-G", "openshell-demo.beta"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let effective = String::from_utf8(output.stdout).unwrap();
+        for option in [
+            "stricthostkeychecking true",
+            "hostkeyalias sandbox",
+            "hostkeyalgorithms ssh-mldsa44-ed25519",
+            "kexalgorithms mlkem768x25519-sha256",
+            "userknownhostsfile /dev/null",
+            "globalknownhostsfile /dev/null",
+        ] {
+            assert!(effective.lines().any(|line| line == option), "{option}");
+        }
+        assert!(effective.contains("knownhostscommand /usr/bin/awk -v expected=SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        assert_connection_sharing_disabled(&effective);
     }
 
     #[test]
@@ -2897,7 +2969,7 @@ mod tests {
     #[test]
     fn ssh_base_command_overrides_user_connection_sharing() {
         let effective =
-            effective_ssh_config(&ssh_base_command("openshell ssh-proxy"), &["-N", "sandbox"]);
+            effective_ssh_config(&ssh_base_command("openshell ssh-proxy", &test_pin()), &["-N", "sandbox"]);
         assert_connection_sharing_disabled(&effective);
     }
 
@@ -2906,6 +2978,7 @@ mod tests {
     fn forward_ssh_command_overrides_user_multiplexing_and_forking() {
         let forward = ssh_forward_command(
             "openshell ssh-proxy --sandbox demo",
+            &test_pin(),
             "sandbox-id",
             &ForwardSpec::new(18080),
         );
@@ -2921,7 +2994,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn upload_ssh_command_overrides_user_multiplexing_and_forking() {
-        let upload = ssh_upload_command("openshell ssh-proxy --sandbox demo");
+        let upload = ssh_upload_command("openshell ssh-proxy --sandbox demo", &test_pin());
         let effective = effective_ssh_config(&upload, &[]);
         assert_connection_sharing_disabled(&effective);
         for expected in [
