@@ -567,6 +567,7 @@ impl ServerState {
         let replica_id = compute::lease::replica_id();
         compute.configure_ssh_identities(credentials.clone());
         let peer_endpoint = derive_peer_endpoint(&config);
+        let peer_routes = Arc::new(supervisor_session::PeerRouteCache::for_gateway(&config));
         let grpc_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
         let reflection_service = reflection::build_gateway_reflection_service(&config)
             .expect("compiled public gateway descriptors must be valid");
@@ -592,7 +593,7 @@ impl ServerState {
             config_delivery,
             replica_id,
             peer_endpoint,
-            peer_routes: Arc::new(supervisor_session::PeerRouteCache::default()),
+            peer_routes,
             service_upstreams: Arc::new(service_routing::ServiceUpstreamPool::default()),
             gateway_ring: Arc::new(std::sync::RwLock::new(gateway_ring::GatewayRing::default())),
             gateway_peers: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -628,13 +629,9 @@ fn derive_peer_endpoint(config: &Config) -> Option<String> {
         return None;
     }
 
-    let scheme = if config.tls.is_some() {
-        "https"
-    } else {
-        "http"
-    };
+    config.tls.as_ref()?;
     Some(format!(
-        "{scheme}://{pod}.{service}.{namespace}.svc.cluster.local:{port}",
+        "https://{pod}.{service}.{namespace}.svc.cluster.local:{port}",
         pod = pod_name.trim(),
         service = service.trim(),
         namespace = namespace.trim(),
@@ -642,25 +639,16 @@ fn derive_peer_endpoint(config: &Config) -> Option<String> {
     ))
 }
 
-/// Reject a plaintext peer endpoint on a gateway that serves TLS.
-///
-/// Peer relay traffic carries whole supervisor sessions between replicas. The
-/// chart renders a plaintext peer endpoint only when the gateway itself serves
+/// Validate this replica's advertised address before publishing it to other gateways.
 fn validate_peer_endpoint_scheme(config: &Config, peer_endpoint: &str) -> Result<()> {
-    if peer_endpoint.starts_with("https://") {
+    if supervisor_owner::dialable_peer_endpoint(peer_endpoint).is_some()
+        && (config.tls.is_none() || peer_endpoint.starts_with("https://"))
+    {
         return Ok(());
     }
-    if config.tls.is_some() {
-        return Err(Error::config(format!(
-            "gateway peer endpoint {peer_endpoint} is plaintext but this gateway serves TLS; \
-             set an https:// OPENSHELL_PEER_ENDPOINT so peer relay traffic is not downgraded"
-        )));
-    }
-    warn!(
-        peer_endpoint,
-        "gateway peer relay traffic is plaintext because this gateway does not serve TLS"
-    );
-    Ok(())
+    Err(Error::config(
+        "gateway replicas require HTTPS. A plaintext development listener can advertise numeric loopback only",
+    ))
 }
 
 /// Run the `OpenShell` server.
@@ -2314,10 +2302,11 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_peer_endpoint_is_allowed_on_a_plaintext_gateway() {
+    fn plaintext_gateway_can_only_advertise_loopback() {
         let config = Config::new(None);
         assert!(config.tls.is_none());
-        validate_peer_endpoint_scheme(&config, "http://10.0.0.1:8080").unwrap();
+        validate_peer_endpoint_scheme(&config, "http://127.0.0.1:8080").unwrap();
+        assert!(validate_peer_endpoint_scheme(&config, "http://10.0.0.1:8080").is_err());
     }
 
     static DETECTION_PROBE_ORDER: LazyLock<Mutex<Vec<&'static str>>> =

@@ -13,7 +13,7 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::{Ascii, MetadataValue};
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -118,47 +118,64 @@ impl PeerTlsClientConfig {
         }
     }
 
-    fn load(&self) -> Result<ClientTlsConfig, Status> {
-        let mut tls = if let Some(path) = self.ca_file.as_deref() {
-            let pem = std::fs::read(path).map_err(|err| {
+    fn permits_endpoint(&self, endpoint: &str, require_tls: bool) -> bool {
+        crate::supervisor_owner::dialable_peer_endpoint(endpoint).is_some()
+            && (endpoint.starts_with("https://")
+                || (!require_tls
+                    && self.ca_file.is_none()
+                    && self.cert_file.is_none()
+                    && self.key_file.is_none()
+                    && self.server_name.is_none()))
+    }
+
+    async fn connect(&self, endpoint: &str, require_tls: bool) -> Result<Channel, Status> {
+        if !self.permits_endpoint(endpoint, require_tls) {
+            return Err(Status::failed_precondition(
+                "gateway peers require authenticated HTTPS",
+            ));
+        }
+        if !endpoint.starts_with("https://") {
+            return connect_local_peer(endpoint).await;
+        }
+        let read = |path: &std::path::Path, label: &str| {
+            std::fs::read(path).map_err(|error| {
                 Status::failed_precondition(format!(
-                    "failed to read gateway peer TLS CA {}: {err}",
+                    "failed to read gateway peer TLS {label} {}: {error}",
                     path.display()
                 ))
-            })?;
-            ClientTlsConfig::new().ca_certificate(Certificate::from_pem(pem))
-        } else {
-            ClientTlsConfig::new().with_native_roots()
+            })
         };
-
-        match (self.cert_file.as_deref(), self.key_file.as_deref()) {
-            (Some(cert_path), Some(key_path)) => {
-                let cert = std::fs::read(cert_path).map_err(|err| {
-                    Status::failed_precondition(format!(
-                        "failed to read gateway peer TLS certificate {}: {err}",
-                        cert_path.display()
-                    ))
-                })?;
-                let key = std::fs::read(key_path).map_err(|err| {
-                    Status::failed_precondition(format!(
-                        "failed to read gateway peer TLS key {}: {err}",
-                        key_path.display()
-                    ))
-                })?;
-                tls = tls.identity(Identity::from_pem(cert, key));
-            }
-            (None, None) => {}
+        let ca = self
+            .ca_file
+            .as_deref()
+            .map(|path| read(path, "CA"))
+            .transpose()?;
+        let identity = match (self.cert_file.as_deref(), self.key_file.as_deref()) {
+            (Some(cert), Some(key)) => Some((read(cert, "certificate")?, read(key, "key")?)),
+            (None, None) => None,
             _ => {
                 return Err(Status::failed_precondition(format!(
                     "{PEER_TLS_CERT_FILE_ENV} and {PEER_TLS_KEY_FILE_ENV} must be configured together"
                 )));
             }
-        }
-
-        if let Some(server_name) = self.server_name.as_deref() {
-            tls = tls.domain_name(server_name);
-        }
-        Ok(tls)
+        };
+        let ca = ca.ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "{PEER_TLS_CA_FILE_ENV} is required for managed gateway peers"
+            ))
+        })?;
+        openshell_core::gateway_transport::connect_tls(
+            endpoint,
+            self.server_name.as_deref(),
+            &ca,
+            identity
+                .as_ref()
+                .map(|(cert, key)| (cert.as_slice(), key.as_slice())),
+        )
+        .await
+        .map_err(|error| {
+            Status::unavailable(format!("gateway peer TLS connection failed: {error}"))
+        })
     }
 }
 
@@ -176,6 +193,8 @@ fn nonempty_env(name: &str) -> Option<String> {
 /// file read, and a store read.
 #[derive(Default)]
 pub struct PeerRouteCache {
+    tls: PeerTlsClientConfig,
+    require_tls: bool,
     channels: Mutex<HashMap<String, Channel>>,
     token: Mutex<Option<CachedPeerToken>>,
     owners: Mutex<OwnerCache>,
@@ -205,6 +224,14 @@ struct CachedOwner {
 }
 
 impl PeerRouteCache {
+    pub(crate) fn for_gateway(config: &openshell_core::Config) -> Self {
+        Self {
+            tls: PeerTlsClientConfig::from_env(),
+            require_tls: config.tls.is_some(),
+            ..Default::default()
+        }
+    }
+
     /// Cloning a `Channel` shares the existing connection, so concurrent relays
     /// to the same peer multiplex as HTTP/2 streams instead of dialing again.
     async fn channel(&self, endpoint: &str) -> Result<Channel, Status> {
@@ -213,7 +240,7 @@ impl PeerRouteCache {
             return Ok(channel);
         }
 
-        let connected = build_peer_channel(endpoint).await?;
+        let connected = self.tls.connect(endpoint, self.require_tls).await?;
         let mut channels = self.channels.lock().unwrap();
         // Two relays can miss together; keep whichever landed first so both
         // end up on one connection and the loser's channel is dropped.
@@ -1499,21 +1526,14 @@ impl tonic::service::Interceptor for PeerAuthInterceptor {
     }
 }
 
-async fn build_peer_channel(endpoint: &str) -> Result<Channel, Status> {
-    let mut ep = Endpoint::from_shared(endpoint.to_string())
+async fn connect_local_peer(endpoint: &str) -> Result<Channel, Status> {
+    let ep = Endpoint::from_shared(endpoint.to_string())
         .map_err(|err| Status::internal(format!("invalid gateway peer endpoint: {err}")))?
         .connect_timeout(Duration::from_secs(10))
         .http2_keep_alive_interval(Duration::from_secs(10))
         .keep_alive_while_idle(true)
         .keep_alive_timeout(Duration::from_secs(20))
         .http2_adaptive_window(true);
-
-    if endpoint.starts_with("https://") {
-        let peer_tls = PeerTlsClientConfig::from_env().load()?;
-        ep = ep
-            .tls_config(peer_tls)
-            .map_err(|err| Status::internal(format!("failed to configure peer TLS: {err}")))?;
-    }
 
     ep.connect()
         .await
@@ -1917,6 +1937,12 @@ fn preferred_peer_redirect(state: &Arc<ServerState>, sandbox_id: &str) -> Option
         peers.get(&preferred).cloned()
     };
 
+    let peer_endpoint = peer_endpoint.filter(|endpoint| {
+        state
+            .peer_routes
+            .tls
+            .permits_endpoint(endpoint, state.peer_routes.require_tls)
+    });
     ring_redirect(&state.replica_id, &preferred, peer_endpoint)
 }
 
@@ -3587,40 +3613,155 @@ mod tests {
         );
     }
 
-    #[test]
-    fn peer_tls_client_config_requires_certificate_and_key_together() {
+    #[tokio::test]
+    async fn peer_tls_client_config_requires_certificate_and_key_together() {
         let config = PeerTlsClientConfig {
             cert_file: Some("client.crt".into()),
             ..Default::default()
         };
 
         let err = config
-            .load()
+            .connect("https://127.0.0.1:1", true)
+            .await
             .expect_err("an incomplete peer mTLS identity must fail closed");
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(err.message().contains(PEER_TLS_KEY_FILE_ENV));
     }
 
-    #[test]
-    fn peer_tls_client_config_loads_chart_ca_identity_and_server_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let ca = dir.path().join("ca.crt");
-        let cert = dir.path().join("tls.crt");
-        let key = dir.path().join("tls.key");
-        std::fs::write(&ca, b"test-ca").unwrap();
-        std::fs::write(&cert, b"test-cert").unwrap();
-        std::fs::write(&key, b"test-key").unwrap();
+    #[tokio::test]
+    async fn managed_peer_requires_https_and_an_explicit_authority() {
+        let config = PeerTlsClientConfig::default();
+        assert!(config.permits_endpoint("http://127.0.0.1:9090", false));
+        assert!(config.permits_endpoint("http://[::1]:9090", false));
+        for endpoint in [
+            "http://192.0.2.10:9090",
+            "http://localhost:9090",
+            "https://caller@host",
+            "unix:///tmp/peer",
+        ] {
+            assert!(!config.permits_endpoint(endpoint, false));
+        }
+        for endpoint in [
+            "http://192.0.2.10:8080",
+            "http://127.0.0.1:1",
+            "https://127.0.0.1:1",
+        ] {
+            let error = config.connect(endpoint, true).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        }
+    }
 
-        let config = PeerTlsClientConfig {
-            ca_file: Some(ca),
-            cert_file: Some(cert),
-            key_file: Some(key),
-            server_name: Some("openshell.openshell.svc.cluster.local".to_string()),
+    #[tokio::test]
+    async fn managed_peer_rpc_authenticates_both_replicas() {
+        use rustls::crypto::aws_lc_rs::{
+            cipher_suite::{TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384},
+            kx_group::{X25519, X25519MLKEM768},
         };
-
-        config
-            .load()
-            .expect("complete chart peer TLS materials should configure tonic");
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
+        let name = "peer.gateway.test";
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = openshell_bootstrap::pki::generate_pki(&[name.to_owned()]).unwrap();
+        let ca = CertificateDer::from_pem_slice(bundle.ca_cert_pem.as_bytes()).unwrap();
+        let server = CertificateDer::from_pem_slice(bundle.server_cert_pem.as_bytes()).unwrap();
+        let client = CertificateDer::from_pem_slice(bundle.client_cert_pem.as_bytes()).unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let cert_path = dir.path().join("tls.crt");
+        let key_path = dir.path().join("tls.key");
+        std::fs::write(&ca_path, bundle.ca_cert_pem).unwrap();
+        std::fs::write(&cert_path, bundle.client_cert_pem).unwrap();
+        std::fs::write(&key_path, bundle.client_key_pem).unwrap();
+        for (group, cipher, expected_name, accepted) in [
+            (X25519MLKEM768, TLS13_AES_256_GCM_SHA384, name, true),
+            (X25519, TLS13_AES_256_GCM_SHA384, name, false),
+            (X25519MLKEM768, TLS13_AES_128_GCM_SHA256, name, false),
+            (
+                X25519MLKEM768,
+                TLS13_AES_256_GCM_SHA384,
+                "other.gateway.test",
+                false,
+            ),
+        ] {
+            let mut provider = openshell_crypto::tls::provider();
+            provider.kx_groups = vec![group];
+            provider.cipher_suites = vec![cipher];
+            let provider = Arc::new(provider);
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca.clone()).unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider.clone(),
+            )
+            .build()
+            .unwrap();
+            let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![server.clone()],
+                    PrivatePkcs8KeyDer::from_pem_slice(bundle.server_key_pem.as_bytes())
+                        .unwrap()
+                        .into(),
+                )
+                .unwrap();
+            tls.alpn_protocols = vec![b"h2".to_vec()];
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("https://{}", listener.local_addr().unwrap());
+            let (finished, done) = oneshot::channel();
+            let client_der = client.clone();
+            let receive = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                    .accept(socket)
+                    .await;
+                if !accepted {
+                    assert!(tls.is_err());
+                    return;
+                }
+                let stream = tls.unwrap();
+                assert_eq!(
+                    stream.get_ref().1.peer_certificates().unwrap()[0],
+                    client_der
+                );
+                let service = hyper::service::service_fn(
+                    |req: http::Request<hyper::body::Incoming>| async move {
+                        assert_eq!(
+                            req.uri().path(),
+                            "/openshell.v1.OpenShell/PeerNotifyConfigUpdate"
+                        );
+                        assert_eq!(req.headers()["authorization"], "Bearer test-peer-token");
+                        Ok::<_, Infallible>(fake_peer_response(FakePeerReply::EmptyOk))
+                    },
+                );
+                let server =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+                tokio::select! {
+                    result = server.serve_connection(hyper_util::rt::TokioIo::new(stream), service) => result.unwrap(),
+                    _ = done => {}
+                }
+            });
+            let mut state = crate::grpc::test_support::test_server_state().await;
+            Arc::get_mut(&mut state).unwrap().peer_routes = Arc::new(PeerRouteCache {
+                require_tls: true,
+                tls: PeerTlsClientConfig {
+                    ca_file: Some(ca_path.clone()),
+                    cert_file: Some(cert_path.clone()),
+                    key_file: Some(key_path.clone()),
+                    server_name: Some(expected_name.into()),
+                },
+                ..Default::default()
+            });
+            seed_peer_token(&state);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let result =
+                    forward_config_notify_to_peer(&state, &endpoint, Default::default()).await;
+                assert_eq!(result.is_ok(), accepted, "{result:?}");
+                let _ = finished.send(());
+                receive.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
     }
 
     fn sandbox_record(id: &str, name: &str) -> Sandbox {
@@ -4824,10 +4965,7 @@ mod tests {
             dialable_peer_endpoint("https://10.0.0.1:8080"),
             Some("https://10.0.0.1:8080")
         );
-        assert_eq!(
-            dialable_peer_endpoint("http://10.0.0.1:8080"),
-            Some("http://10.0.0.1:8080")
-        );
+        assert_eq!(dialable_peer_endpoint("http://10.0.0.1:8080"), None);
     }
 
     #[test]

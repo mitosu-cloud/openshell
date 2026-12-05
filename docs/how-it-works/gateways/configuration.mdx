@@ -327,6 +327,8 @@ certificate trust boundary.
 
 The client-certificate handshake policy has no `require_client_auth` TOML field. Client certificates are optional at the transport layer; gateway RPC authorization enforces the configured user or sandbox identity.
 
+Set `require_post_quantum = true` in `[openshell.gateway.tls]`, or pass `--tls-post-quantum`, to require TLS 1.3, X25519MLKEM768, AES-256-GCM and ML-DSA-87 gateway identities. Replica forwarding always uses this profile for HTTPS. A development listener without TLS configuration can forward locally over numeric loopback HTTP. Configure its trust with `OPENSHELL_PEER_TLS_CA_FILE` and set `OPENSHELL_PEER_TLS_SERVER_NAME` when dialing a pod IP with a service DNS certificate. Supply the peer certificate and key together when the receiving gateway requires mutual TLS.
+
 `[openshell.gateway.tls]` supports optional SNI-based dual-certificate mode for deployments that need separate internal and external server certificates. Set `external_cert_path` and `external_key_path` to point at the external (e.g. ACME/publicly-trusted) certificate and key. List the hostnames that should be served with the external certificate in `external_server_names`. Connections whose TLS SNI hostname matches one of those names receive the external certificate; all other connections (including those with no SNI) receive the primary internal certificate from `cert_path`/`key_path`. Both fields must be set together — providing only one is a configuration error. On Kubernetes with the Helm chart, the external certificate is managed automatically when `certManager.serverIssuerRef.name` is set; the chart populates these fields from the cert-manager-issued external server certificate.
 
 `[openshell.gateway] policy_validation_failure_mode` controls what sandbox supervisors do when a complete candidate policy fails runtime validation. The default, `fail_closed`, deactivates the previous network policy, closes relays pinned to it, and denies new egress until a valid generation loads. `retain_last_valid` leaves the previous valid generation active. Both modes reject the candidate atomically; startup keeps the workload unstarted until the effective policy and matching provider configuration pass admission. A rejected startup exposes `ConfigurationInvalid` and remains available for policy/provider repair in either mode. Gateway mutation paths that can preflight a known effective scope reject invalid candidates before persistence and leave the active policy unchanged regardless of this setting. Changing the value requires restarting the gateway so it can reload `gateway.toml` and distribute the new posture to sandbox supervisors.
@@ -710,7 +712,7 @@ Multi-replica gateways relay session-bound traffic to the replica that owns a sa
 | `OPENSHELL_PEER_TOKEN_AUDIENCE` | Required token audience. Defaults to `openshell-gateway-peer`. |
 | `OPENSHELL_PEER_POD_LABELS` | Comma-separated labels a calling pod must carry. |
 | `OPENSHELL_PEER_TOKEN_CACHE_TTL_SECS` | How long a verified peer identity is cached. Defaults to `60`. |
-| `OPENSHELL_PEER_TLS_CA_FILE` | CA bundle for peer connections. Falls back to the platform trust store. |
+| `OPENSHELL_PEER_TLS_CA_FILE` | CA bundle used to verify replica connections. Required for all HTTPS replica connections. |
 | `OPENSHELL_PEER_TLS_CERT_FILE` / `OPENSHELL_PEER_TLS_KEY_FILE` | Client certificate and key for peer mTLS. Set both or neither. |
 | `OPENSHELL_PEER_TLS_SERVER_NAME` | Name verified on peer certificates. |
 

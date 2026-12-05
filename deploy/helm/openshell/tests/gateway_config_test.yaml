@@ -1137,7 +1137,7 @@ tests:
             valueFrom:
               fieldRef:
                 fieldPath: status.podIP
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[0].env
           content:
             name: OPENSHELL_PEER_ENDPOINT
@@ -1505,3 +1505,26 @@ tests:
       - equal:
           path: spec.template.spec.terminationGracePeriodSeconds
           value: 3
+
+  - it: requires managed TLS for replica forwarding
+    template: templates/deployment.yaml
+    set:
+      workload.kind: deployment
+      replicaCount: 2
+      server.externalDbSecret: replica-db
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_TLS_POST_QUANTUM
+            value: "true"
+  - it: refuses multi-replica plaintext
+    template: templates/statefulset.yaml
+    set:
+      workload.kind: deployment
+      replicaCount: 2
+      server.externalDbSecret: replica-db
+      server.disableTls: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway replica forwarding requires TLS"

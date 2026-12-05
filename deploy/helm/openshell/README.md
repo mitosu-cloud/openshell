@@ -328,6 +328,8 @@ Kubernetes TokenReview API, verify the live pod UID and Helm selector labels,
 and authorize only the internal `PeerRelay` RPC. The chart does not create or
 accept a shared gateway peer Secret.
 
+Multiple replicas, including an autoscaling group, require ML-DSA-87 server and CA certificates. The built-in PKI issues them. For operator-supplied TLS Secrets, include the issuing CA in `ca.crt` in the server Secret and provision an ML-DSA-87 peer client identity when using mTLS. The chart enables the managed TLS profile when the maximum replica count exceeds one.
+
 With gateway TLS enabled, peer calls use the chart CA and client TLS Secret for
 server verification and mTLS. The client verifies the stable gateway Service
 DNS name while connecting directly to the owning pod. Custom TLS Secrets must

@@ -211,6 +211,8 @@ pub struct GatewayFileSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayTlsFileConfig {
+    #[serde(default)]
+    pub require_post_quantum: bool,
     pub cert_path: PathBuf,
     pub key_path: PathBuf,
     #[serde(default)]

@@ -185,6 +185,11 @@ fn local_endpoint(endpoint: &str) -> bool {
     {
         return Path::new(path).is_absolute();
     }
+    is_loopback_http_endpoint(endpoint)
+}
+
+/// Accept plaintext HTTP only for a numeric loopback address.
+pub fn is_loopback_http_endpoint(endpoint: &str) -> bool {
     let Ok(uri) = endpoint.parse::<Uri>() else {
         return false;
     };

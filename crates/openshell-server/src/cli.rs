@@ -186,6 +186,10 @@ struct RunArgs {
     #[arg(long, env = "OPENSHELL_DISABLE_TLS")]
     disable_tls: bool,
 
+    /// Require the managed TLS profile for the gateway listener and replica forwarding.
+    #[arg(long, env = "OPENSHELL_TLS_POST_QUANTUM")]
+    tls_post_quantum: bool,
+
     /// OIDC issuer URL for JWT-based authentication.
     /// When set, the server validates `authorization: Bearer` tokens on gRPC
     /// requests against the issuer's JWKS endpoint.
@@ -394,6 +398,7 @@ fn prepare_server_config_with_drivers(
     if let Some(file) = file.as_ref() {
         merge_file_into_args(args, &file.openshell.gateway, matches);
     }
+    validate_managed_tls(args)?;
     let legacy_compute_driver_env_seen = resolve_legacy_driver_selector_env(args)?;
     normalize_compute_driver_socket_args(args)?;
     let compute_driver = compute_drivers
@@ -473,7 +478,7 @@ fn prepare_server_config_with_drivers(
             // When present, CLI certificates are still verified and may be
             // promoted to users by the independently configured mTLS policy.
             require_client_auth: false,
-            require_post_quantum: false,
+            require_post_quantum: args.tls_post_quantum,
             client_ca_path: args.tls_client_ca.clone(),
             external_cert_path: ext_cert,
             external_key_path: ext_key,
@@ -896,6 +901,7 @@ fn run_effective_config_preflight(
         // remain transport-free. In particular, the deprecated selector must
         // fail here exactly when the immediately following daemon invocation
         // would fail.
+        validate_managed_tls(&run)?;
         resolve_legacy_driver_selector_env(&mut run)?;
         normalize_compute_driver_socket_args(&mut run)?;
 
@@ -1213,6 +1219,15 @@ fn resolve_aux_listener(
     }
 }
 
+fn validate_managed_tls(args: &RunArgs) -> Result<()> {
+    if args.tls_post_quantum && args.disable_tls {
+        return Err(miette::miette!(
+            "managed TLS requires an enabled gateway TLS listener"
+        ));
+    }
+    Ok(())
+}
+
 /// Apply gateway-wide values from `[openshell.gateway]` onto `RunArgs` for
 /// every argument that is still sourced from clap's built-in default.
 ///
@@ -1280,6 +1295,9 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
     }
     // TLS gateway listener fields
     if let Some(tls) = &file.tls {
+        if arg_defaulted(matches, "tls_post_quantum") {
+            args.tls_post_quantum = tls.require_post_quantum;
+        }
         if args.tls_cert.is_none() && arg_defaulted(matches, "tls_cert") {
             args.tls_cert = Some(tls.cert_path.clone());
         }
@@ -3656,6 +3674,21 @@ enable_loopback_service_http = false
                     "env var must win over file"
                 );
             });
+    }
+
+    #[test]
+    fn managed_tls_file_and_command_line_select_the_same_profile() {
+        let file = config_file_from_toml(
+            "[openshell.gateway.tls]\ncert_path='cert.pem'\nkey_path='key.pem'\nrequire_post_quantum=true\n",
+        );
+        let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+        merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+        assert!(args.tls_post_quantum);
+        let (args, _) = parse_with_args(&["openshell-gateway", "--tls-post-quantum"]);
+        assert!(args.tls_post_quantum);
+        let (mut args, matches) = parse_with_args(&["openshell-gateway", "--disable-tls"]);
+        merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+        assert!(super::validate_managed_tls(&args).is_err());
     }
 
     #[test]
