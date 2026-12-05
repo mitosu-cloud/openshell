@@ -208,6 +208,7 @@ mod tests {
             }
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let (finished, received) = tokio::sync::oneshot::channel();
             let peer = tokio::spawn(async move {
                 let session = tokio_rustls::TlsAcceptor::from(Arc::new(config))
                     .accept(listener.accept().await.unwrap().0)
@@ -246,8 +247,11 @@ mod tests {
                 let mut trailers = http::HeaderMap::new();
                 trailers.insert("grpc-status", "0".parse().unwrap());
                 stream.send_trailers(trailers).unwrap();
-                h2.graceful_shutdown();
-                while h2.accept().await.is_some() {}
+                // Drive the connection until the client has consumed the response.
+                tokio::select! {
+                    _ = received => {}
+                    incoming = h2.accept() => assert!(incoming.is_none()),
+                }
             });
             tokio::time::timeout(Duration::from_secs(10), async {
                 let channel =
@@ -266,6 +270,7 @@ mod tests {
                 } else {
                     assert!(channel.is_err());
                 }
+                let _ = finished.send(());
                 peer.await.unwrap();
             })
             .await
