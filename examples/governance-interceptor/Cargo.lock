@@ -2001,10 +2001,13 @@ dependencies = [
  "prost",
  "prost-reflect",
  "prost-types",
+ "rcgen",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-stream",
  "tonic",
+ "zeroize",
 ]
 
 [[package]]

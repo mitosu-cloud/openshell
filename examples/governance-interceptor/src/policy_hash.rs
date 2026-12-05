@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use crate::proto_json::decode_message_to_json;
 
-pub(crate) const HASH_ALGORITHM: &str = "openshell-governance-protojson-sha256-v2";
-const HASH_PREFIX: &str = "sha256:v2:";
+pub(crate) const HASH_ALGORITHM: &str = "openshell-governance-protojson-sha512-v3";
+const HASH_PREFIX: &str = "sha512:v3:";
 const SANDBOX_POLICY_TYPE: &str = "openshell.sandbox.v1.SandboxPolicy";
 const PROVIDER_PROFILE_TYPE: &str = "openshell.v1.ProviderProfile";
 const POLICY_DOMAIN: &str = "openshell-governance-policy";
@@ -38,7 +38,7 @@ pub(crate) fn canonical_profile_snapshot_revision(
         .collect::<Result<Vec<_>, String>>()?;
     canonical_profiles.sort_by(|left, right| left.0.cmp(right.0));
 
-    let mut hasher = openshell_crypto::sha256_digest().map_err(|error| error.to_string())?;
+    let mut hasher = openshell_crypto::sha512_digest().map_err(|error| error.to_string())?;
     hasher
         .update(HASH_ALGORITHM.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -60,9 +60,9 @@ pub(crate) fn canonical_profile_snapshot_revision(
     ))
 }
 
-pub(crate) fn is_v2_digest(value: &str) -> bool {
+pub(crate) fn is_v3_digest(value: &str) -> bool {
     value.strip_prefix(HASH_PREFIX).is_some_and(|digest| {
-        digest.len() == 64
+        digest.len() == 128
             && digest
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -74,7 +74,7 @@ where
     M: Message,
 {
     let canonical = canonical_message_bytes(type_name, message)?;
-    let mut hasher = openshell_crypto::sha256_digest().map_err(|error| error.to_string())?;
+    let mut hasher = openshell_crypto::sha512_digest().map_err(|error| error.to_string())?;
     hasher
         .update(HASH_ALGORITHM.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -130,7 +130,7 @@ fn write_canonical_json(value: &Value, output: &mut Vec<u8>) -> Result<(), Strin
     Ok(())
 }
 
-fn hash_framed(hasher: &mut dyn Digest, bytes: &[u8]) -> Result<(), String> {
+fn hash_framed(hasher: &mut dyn Digest<64>, bytes: &[u8]) -> Result<(), String> {
     let length = u64::try_from(bytes.len()).map_err(|_| "hash input exceeds framing limit")?;
     hasher
         .update(&length.to_be_bytes())
@@ -226,11 +226,15 @@ mod tests {
     }
 
     #[test]
-    fn digest_format_is_explicitly_v2() {
+    fn digest_format_is_explicitly_v3() {
         let digest = canonical_policy_hash(&SandboxPolicy::default()).unwrap();
-        assert!(is_v2_digest(&digest));
-        assert!(!is_v2_digest("sha256:deadbeef"));
-        assert!(!is_v2_digest(&format!("{HASH_PREFIX}{}", "A".repeat(64))));
+        assert!(is_v3_digest(&digest));
+        assert_eq!(
+            digest,
+            "sha512:v3:e6a58526c2484cefca074093615c08645011749b8650065ae311d6cbc709b4bc68bb36fab81d5b016ed98c3d744da8f0c4488d7a656d386eb559ca22ed1a9f26"
+        );
+        assert!(!is_v3_digest("sha256:deadbeef"));
+        assert!(!is_v3_digest(&format!("{HASH_PREFIX}{}", "A".repeat(128))));
     }
 
     fn policy_with_nested_maps(reverse: bool) -> SandboxPolicy {

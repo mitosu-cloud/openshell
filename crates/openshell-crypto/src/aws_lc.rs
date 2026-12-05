@@ -11,17 +11,19 @@ use aws_lc_rs::{
 };
 
 pub struct AwsLc;
-struct Sha256(digest::Context);
+struct ShaContext(digest::Context);
 
-impl Digest for Sha256 {
+impl<const N: usize> Digest<N> for ShaContext {
     fn update(&mut self, bytes: &[u8]) -> Result<(), CryptoError> {
         self.0.update(bytes);
         Ok(())
     }
-    fn finish(self: Box<Self>) -> Result<[u8; 32], CryptoError> {
-        let mut output = [0; 32];
-        output.copy_from_slice(self.0.finish().as_ref());
-        Ok(output)
+    fn finish(self: Box<Self>) -> Result<[u8; N], CryptoError> {
+        self.0
+            .finish()
+            .as_ref()
+            .try_into()
+            .map_err(|_| CryptoError::Operation)
     }
 }
 
@@ -31,7 +33,7 @@ impl CryptoBackend for AwsLc {
             backend: "aws-lc",
             provider_version: None,
             fips: FipsState::NotVerified,
-            primitives: &["CSPRNG", "SHA-256", "AES-256-GCM"],
+            primitives: &["CSPRNG", "SHA-256", "SHA-512", "AES-256-GCM"],
             key_algorithms: &[
                 "ECDSA-P256-SHA256",
                 "ECDSA-P384-SHA384",
@@ -47,7 +49,10 @@ impl CryptoBackend for AwsLc {
             .map_err(|_| CryptoError::Random)
     }
     fn sha256_digest(&self) -> Result<Box<dyn Digest>, CryptoError> {
-        Ok(Box::new(Sha256(digest::Context::new(&digest::SHA256))))
+        Ok(Box::new(ShaContext(digest::Context::new(&digest::SHA256))))
+    }
+    fn sha512_digest(&self) -> Result<Box<dyn Digest<64>>, CryptoError> {
+        Ok(Box::new(ShaContext(digest::Context::new(&digest::SHA512))))
     }
     fn seal(
         &self,

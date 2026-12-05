@@ -36,8 +36,8 @@ cargo run -- \
 ```
 
 At startup the example parses `policy.yaml`, converts it to the protobuf JSON
-shape used by sandbox creation, computes a canonical SHA-256 digest, and signs
-that digest as an EdDSA JWT. The interceptor adds that JWT to each governed
+shape used by sandbox creation, computes a canonical SHA-512 digest, and signs
+that digest as an ML-DSA-87 JWT. The interceptor adds that JWT to each governed
 sandbox under `metadata.annotations["openshell.nvidia.com/policy-signature"]`
 and verifies the JWT against the sandbox policy during the `CreateSandbox`
 validate phase. The signing key is generated in memory on each interceptor
@@ -48,8 +48,8 @@ process.
 The example owns this digest contract independently of the gateway. It uses a
 local reflected protobuf codec, recursively sorts ProtoJSON object keys, and
 preserves repeated-field order. Policy and profile hashes use the
-`sha256:v2:<hex>` format, and their JWTs require
-`hash_algorithm=openshell-governance-protojson-sha256-v2`. The gateway's policy
+`sha512:v3:<hex>` format, and their JWTs require
+`hash_algorithm=openshell-governance-protojson-sha512-v3`. The gateway's policy
 hash is a separate operational revision identifier and is not expected to
 match the signed governance hash.
 

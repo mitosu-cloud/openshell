@@ -13,6 +13,8 @@ license = "Apache-2.0"
 [dependencies]
 openshell-crypto = { path = "../../crates/openshell-crypto" }
 jsonwebtoken = "10"
+rcgen = { version = "0.14.10", default-features = false }
+zeroize = "1"
 openshell-core = { path = "../../crates/openshell-core", default-features = false }
 openshell-policy = { path = "../../crates/openshell-policy" }
 openshell-providers = { path = "../../crates/openshell-providers" }
@@ -24,6 +26,9 @@ serde_json = "1"
 serde_yml = { package = "noyalib", version = "0.0.53", default-features = false, features = ["std", "compat-serde-yaml"] }
 tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "fs", "signal"] }
 tonic = { version = "0.14", features = ["transport"] }
+
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }
 
 [[bin]]
 name = "governance-interceptor"
