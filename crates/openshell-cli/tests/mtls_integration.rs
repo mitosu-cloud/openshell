@@ -738,6 +738,58 @@ fn isolated_gateway_add_env(
 }
 
 #[tokio::test]
+async fn registered_managed_gateway_authenticates_health_and_rejects_transport_overrides() {
+    let material = openshell_bootstrap::pki::generate_pki(&[]).unwrap();
+    let addr = run_server(
+        material.server_cert_pem,
+        material.server_key_pem,
+        material.ca_cert_pem.clone(),
+    )
+    .await;
+    let dir = tempdir().unwrap();
+    write_gateway_mtls_bundle(
+        dir.path(),
+        "managed",
+        &material.ca_cert_pem,
+        &material.client_cert_pem,
+        &material.client_key_pem,
+    );
+    let endpoint = format!("https://localhost:{}", addr.port());
+    isolated_gateway_add_env(dir.path(), dir.path())
+        .run_async(async {
+            openshell_bootstrap::store_gateway_metadata(
+                "managed",
+                &openshell_bootstrap::GatewayMetadata {
+                    name: "managed".into(),
+                    gateway_endpoint: endpoint.clone(),
+                    gateway_port: addr.port(),
+                    auth_mode: Some(openshell_bootstrap::MANAGED_MTLS.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut tls = TlsOptions::default().with_gateway_name("managed");
+            let mut client = grpc_client(&endpoint, &tls).await.unwrap();
+            assert_eq!(
+                client
+                    .health(HealthRequest {})
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .status,
+                ServiceStatus::Healthy as i32
+            );
+            assert!(grpc_client(&format!("http://{addr}"), &tls).await.is_err());
+            tls.gateway_insecure = true;
+            assert!(grpc_client(&endpoint, &tls).await.is_err());
+            tls.gateway_insecure = false;
+            tls.edge_token = Some("test".into());
+            assert!(grpc_client(&endpoint, &tls).await.is_err());
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn gateway_add_mtls_loopback_uses_explicit_gateway_name() {
     let (ca, ca_key) = build_ca();
     let (server_cert, server_key) = build_server_cert(&ca, &ca_key);

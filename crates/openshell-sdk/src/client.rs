@@ -1272,7 +1272,7 @@ impl WorkspaceScopedClient {
 
 fn interceptor_from_config(config: &ClientConfig) -> Result<EdgeAuthInterceptor> {
     match &config.auth {
-        None => Ok(EdgeAuthInterceptor::noop()),
+        None | Some(AuthConfig::ManagedMtls) => Ok(EdgeAuthInterceptor::noop()),
         Some(AuthConfig::Oidc { token, .. }) => EdgeAuthInterceptor::new(Some(token), None),
         Some(AuthConfig::EdgeJwt(token)) => EdgeAuthInterceptor::new(None, Some(token)),
     }

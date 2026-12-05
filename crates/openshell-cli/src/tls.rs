@@ -89,6 +89,28 @@ impl TlsOptions {
         }
     }
 
+    /// Resolve the transport policy from the same registration as the client identity.
+    pub(crate) fn managed_mtls(&self, server: &str) -> Result<bool> {
+        let name = self
+            .gateway_name
+            .clone()
+            .unwrap_or_else(|| default_gateway_name(server));
+        let name = sanitize_name(&name);
+        if openshell_bootstrap::gateway_metadata_source(&name)?.is_none() {
+            return Ok(false);
+        }
+        let metadata = openshell_bootstrap::load_gateway_metadata(&name)?;
+        if metadata.auth_mode.as_deref() != Some(openshell_bootstrap::MANAGED_MTLS) {
+            return Ok(false);
+        }
+        if !server.starts_with("https://") || self.gateway_insecure || self.is_bearer_auth() {
+            return Err(miette::miette!(
+                "registered gateway requires verified post-quantum mutual TLS"
+            ));
+        }
+        Ok(true)
+    }
+
     /// Returns `true` when using bearer token auth.
     pub fn is_bearer_auth(&self) -> bool {
         self.edge_token.is_some() || self.oidc_token.is_some()
@@ -111,7 +133,7 @@ fn tls_dir_for_gateway(name: &str) -> Option<PathBuf> {
 /// Fallback TLS directory resolution from a server URL.
 ///
 /// Used when no gateway name is set (e.g., `SshProxy` which receives a raw URL).
-fn default_tls_dir(server: &str) -> Option<PathBuf> {
+fn default_gateway_name(server: &str) -> String {
     let mut name = std::env::var("OPENSHELL_GATEWAY")
         .ok()
         .filter(|value| !value.trim().is_empty());
@@ -129,10 +151,11 @@ fn default_tls_dir(server: &str) -> Option<PathBuf> {
         );
     }
 
-    let name = name.unwrap_or_else(|| "openshell".to_string());
-    let safe_name = sanitize_name(&name);
-    let base = xdg_config_dir().ok()?.join("openshell").join("gateways");
-    Some(base.join(safe_name).join("mtls"))
+    name.unwrap_or_else(|| "openshell".to_string())
+}
+
+fn default_tls_dir(server: &str) -> Option<PathBuf> {
+    tls_dir_for_gateway(&default_gateway_name(server))
 }
 
 fn sanitize_name(value: &str) -> String {
@@ -187,6 +210,13 @@ fn load_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>> {
         .into_diagnostic()?
         .ok_or_else(|| miette::miette!("no private key found in TLS key PEM"))?;
     Ok(key)
+}
+
+pub fn managed_rustls_config(materials: &TlsMaterials) -> Result<rustls::ClientConfig> {
+    openshell_core::gateway_transport::client_config(
+        &materials.ca,
+        Some((&materials.cert, &materials.key)),
+    )
 }
 
 pub fn build_rustls_config(materials: &TlsMaterials) -> Result<rustls::ClientConfig> {
@@ -261,6 +291,13 @@ pub fn build_insecure_rustls_config() -> Result<rustls::ClientConfig> {
 
 fn sdk_client_config(server: &str, tls: &TlsOptions) -> Result<ClientConfig> {
     let mut config = ClientConfig::new(server);
+    if tls.managed_mtls(server)? {
+        let materials = require_tls_materials(server, tls)?;
+        config.auth = Some(AuthConfig::ManagedMtls);
+        config.ca_cert = Some(materials.ca);
+        config.client_identity = Some(ClientIdentity::new(materials.cert, materials.key));
+        return Ok(config);
+    }
     config.insecure_skip_verify = tls.gateway_insecure;
     let uses_edge_tunnel = tls.oidc_token.is_none() && tls.edge_token.is_some();
     config.auth = tls

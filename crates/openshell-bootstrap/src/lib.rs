@@ -6,6 +6,8 @@ pub mod jwt;
 pub mod oidc_token;
 
 mod metadata;
+/// Registered gateway authentication profile requiring hybrid TLS and ML-DSA-87.
+pub const MANAGED_MTLS: &str = "ml-dsa-87-mtls";
 pub mod mtls;
 mod paths;
 pub mod pki;

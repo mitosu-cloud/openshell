@@ -35,6 +35,8 @@ The CLI uses one of these authentication modes depending on the gateway's config
 
 The default mode for gateways with a client CA and no OIDC issuer. The CLI presents a client certificate during the TLS handshake, and the gateway can map the verified certificate subject to a local user principal when mTLS user authentication is enabled.
 
+Mitosu registers its embedded gateway with the `ml-dsa-87-mtls` profile. The CLI and terminal interface require TLS 1.3 with X25519MLKEM768, the registered private CA, and ML-DSA-87 client and server certificates. This applies to status checks as well as authenticated commands. A plaintext endpoint, a bearer override, or disabled certificate verification causes the connection to fail.
+
 mTLS user authentication is gateway policy and is independent of the compute driver. Shared deployments can prefer OIDC or a trusted access proxy for user identity and lifecycle management.
 
 Set these environment variables before starting the gateway:

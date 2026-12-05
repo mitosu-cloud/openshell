@@ -23,6 +23,9 @@ tonic-prost = { workspace = true }
 tonic-types = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
+tokio-rustls = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+hyper-util = { workspace = true }
 thiserror = { workspace = true }
 miette = { workspace = true }
 serde = { workspace = true }
@@ -65,10 +68,10 @@ tonic-prost-build = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
+h2 = { workspace = true }
 tempfile = "3"
 tracing-subscriber = { workspace = true }
 rcgen = { workspace = true }
-tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

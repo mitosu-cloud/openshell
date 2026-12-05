@@ -575,7 +575,11 @@ async fn handle_gateway_switch(app: &mut App, tx: mpsc::UnboundedSender<Event>) 
 /// Checks gateway metadata for the auth mode and loads the appropriate
 /// credentials (mTLS certs or OIDC bearer token).
 async fn connect_to_gateway(name: &str, endpoint: &str) -> Result<(Channel, EdgeAuthInterceptor)> {
-    let meta = openshell_bootstrap::get_gateway_metadata(name);
+    let meta = if openshell_bootstrap::gateway_metadata_source(name)?.is_some() {
+        Some(openshell_bootstrap::load_gateway_metadata(name)?)
+    } else {
+        None
+    };
 
     if meta.as_ref().and_then(|m| m.auth_mode.as_deref()) == Some("oidc") {
         let bundle = openshell_bootstrap::oidc_token::load_oidc_token(name).ok_or_else(|| {
@@ -594,7 +598,11 @@ async fn connect_to_gateway(name: &str, endpoint: &str) -> Result<(Channel, Edge
         let channel = build_oidc_channel(name, endpoint).await?;
         Ok((channel, interceptor))
     } else {
-        let channel = build_mtls_channel(name, endpoint).await?;
+        let managed = meta
+            .as_ref()
+            .and_then(|registration| registration.auth_mode.as_deref())
+            == Some(openshell_bootstrap::MANAGED_MTLS);
+        let channel = build_mtls_channel(name, endpoint, managed).await?;
         Ok((channel, EdgeAuthInterceptor::noop()))
     }
 }
@@ -639,7 +647,7 @@ async fn build_oidc_channel(name: &str, endpoint: &str) -> Result<Channel> {
 }
 
 /// Build a gRPC channel using mTLS client certificates.
-async fn build_mtls_channel(name: &str, endpoint: &str) -> Result<Channel> {
+async fn build_mtls_channel(name: &str, endpoint: &str, managed: bool) -> Result<Channel> {
     let mtls_dir = gateway_mtls_dir(name)
         .ok_or_else(|| miette::miette!("cannot determine config directory for gateway {name}"))?;
 
@@ -653,6 +661,15 @@ async fn build_mtls_channel(name: &str, endpoint: &str) -> Result<Channel> {
         .into_diagnostic()
         .map_err(|_| miette::miette!("missing client key for gateway {name}"))?;
 
+    if managed {
+        return openshell_core::gateway_transport::connect_tls(
+            endpoint,
+            None,
+            &ca,
+            Some((&cert, &key)),
+        )
+        .await;
+    }
     let tls_config = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(ca))
         .identity(Identity::from_pem(cert, key));
