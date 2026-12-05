@@ -380,6 +380,10 @@ pub struct TlsConfig {
     #[serde(default)]
     pub require_client_auth: bool,
 
+    /// Require TLS 1.3, hybrid X25519MLKEM768 exchange and ML-DSA-87 identities.
+    #[serde(default)]
+    pub require_post_quantum: bool,
+
     /// Path to an external TLS certificate file (e.g. ACME/publicly-trusted).
     /// When set, the server uses SNI-based certificate selection: connections
     /// whose SNI hostname matches `external_server_names` receive this cert,

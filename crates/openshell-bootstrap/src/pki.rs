@@ -152,15 +152,13 @@ fn load_identity(
     let (tail, cert) = parse_x509_certificate(&block.contents)
         .map_err(|_| miette::miette!("invalid gateway certificate DER"))?;
     let key = KeyPair::from_pem(key_pem).into_diagnostic()?;
-    let algorithm = &cert.public_key().algorithm;
+    openshell_crypto::tls::check_gateway_certificate(&block.contents).into_diagnostic()?;
     miette::ensure!(
         tail.is_empty()
             && cert.is_ca() == ca
             && cert.validity().is_valid()
             && key.algorithm() == &rcgen::PKCS_ML_DSA_87
-            && key.public_key_der() == cert.public_key().raw
-            && cert.signature_algorithm == *algorithm
-            && cert.signature == *algorithm,
+            && key.public_key_der() == cert.public_key().raw,
         "expected a current ML-DSA-87 gateway certificate and matching key"
     );
     Ok((CertificateDer::from(block.contents), key))

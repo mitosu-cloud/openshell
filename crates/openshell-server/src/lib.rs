@@ -1150,15 +1150,7 @@ pub async fn serve(
 
     // Build TLS acceptor when TLS is configured; otherwise serve plaintext.
     let tls_acceptor = if let Some(tls) = &config.tls {
-        let acceptor = TlsAcceptor::from_files(
-            &tls.cert_path,
-            &tls.key_path,
-            tls.client_ca_path.as_deref(),
-            tls.require_client_auth,
-            tls.external_cert_path.as_deref(),
-            tls.external_key_path.as_deref(),
-            tls.external_server_names.clone(),
-        )?;
+        let acceptor = TlsAcceptor::from_config(tls)?;
 
         // Spawn file-watcher-based TLS certificate reload worker.
         // Watches parent directories of cert/key/CA files and atomically
@@ -2299,6 +2291,7 @@ mod tests {
             key_path: "/tmp/key.pem".into(),
             client_ca_path: None,
             require_client_auth: false,
+            require_post_quantum: false,
             external_cert_path: None,
             external_key_path: None,
             external_server_names: Vec::new(),

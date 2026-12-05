@@ -53,6 +53,45 @@ pub fn configuration_provider() -> Arc<CryptoProvider> {
     }
 }
 
+/// Restrict the selected provider to the managed gateway's hybrid group and signature scheme.
+pub fn gateway_provider() -> Result<Arc<CryptoProvider>, rustls::Error> {
+    let mut provider = (*configuration_provider()).clone();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::X25519MLKEM768);
+    if provider.kx_groups.is_empty() {
+        return Err(rustls::Error::General(
+            "gateway TLS requires X25519MLKEM768".into(),
+        ));
+    }
+    let schemes = provider.signature_verification_algorithms.mapping;
+    let index = schemes
+        .iter()
+        .position(|(scheme, _)| *scheme == rustls::SignatureScheme::ML_DSA_87)
+        .ok_or_else(|| rustls::Error::General("gateway TLS requires ML-DSA-87".into()))?;
+    provider.signature_verification_algorithms = WebPkiSupportedAlgorithms {
+        all: schemes[index].1,
+        mapping: &schemes[index..=index],
+    };
+    Ok(Arc::new(provider))
+}
+
+/// Check the public key and signature algorithms of a managed gateway certificate.
+pub fn check_gateway_certificate(der: &[u8]) -> Result<(), rustls::Error> {
+    let invalid = || rustls::Error::General("expected an ML-DSA-87 gateway certificate".into());
+    let (tail, cert) = x509_parser::parse_x509_certificate(der).map_err(|_| invalid())?;
+    let algorithm = &cert.public_key().algorithm;
+    if !tail.is_empty()
+        || algorithm.algorithm.to_id_string() != "2.16.840.1.101.3.4.3.19"
+        || algorithm.parameters.is_some()
+        || cert.signature_algorithm != *algorithm
+        || cert.signature != *algorithm
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Client builder using the same provider as key loading and custom verifiers.
 #[must_use]
 pub fn client_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {

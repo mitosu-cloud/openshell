@@ -473,6 +473,7 @@ fn prepare_server_config_with_drivers(
             // When present, CLI certificates are still verified and may be
             // promoted to users by the independently configured mTLS policy.
             require_client_auth: false,
+            require_post_quantum: false,
             client_ca_path: args.tls_client_ca.clone(),
             external_cert_path: ext_cert,
             external_key_path: ext_key,
