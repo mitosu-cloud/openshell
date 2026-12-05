@@ -4297,12 +4297,13 @@ dependencies = [
  "openshell-core",
  "openshell-crypto",
  "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
- "x509-parser 0.16.0",
+ "x509-parser 0.18.1",
 ]
 
 [[package]]
