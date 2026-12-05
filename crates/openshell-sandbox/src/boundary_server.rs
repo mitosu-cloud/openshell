@@ -4349,7 +4349,7 @@ mod linux {
         };
         use openshell_sandbox_backend::proto::{exchange_frame::Payload, mediate_frame};
         use openshell_sandbox_backend::protobuf::WireMessage as _;
-        use rcgen::PKCS_ED25519;
+        use rcgen::PKCS_ML_DSA_87;
 
         struct FailedWaitProcess;
 
@@ -4526,7 +4526,7 @@ mod linux {
         }
 
         fn test_verification_key() -> GatewayVerificationKey {
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
+            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ML_DSA_87)
                 .expect("generate gateway key");
             GatewayVerificationKey {
                 key_id: "test-key".to_string(),
@@ -4535,13 +4535,13 @@ mod linux {
         }
 
         fn test_auth_material(sandbox_id: &str) -> (GatewayVerificationKey, String) {
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
+            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ML_DSA_87)
                 .expect("generate gateway key");
             let verification_key = GatewayVerificationKey {
                 key_id: "test-key".to_string(),
                 public_key_pem: key.public_key_pem(),
             };
-            let issuer = SessionJwtIssuer::from_ed25519_pem(
+            let issuer = SessionJwtIssuer::from_ml_dsa_87_pem(
                 key.serialize_pem().unwrap().as_bytes(),
                 "test-key",
                 "test-gateway",

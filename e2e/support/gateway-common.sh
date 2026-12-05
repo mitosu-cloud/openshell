@@ -346,7 +346,7 @@ e2e_generate_gateway_jwt() {
   mkdir -p "${jwt_dir}"
   (
     umask 077
-    openssl genpkey -algorithm Ed25519 -out "${jwt_dir}/signing.pem" >/dev/null 2>&1
+    openssl genpkey -algorithm ML-DSA-87 -provparam ml-dsa.output_formats=seed-only -out "${jwt_dir}/signing.pem" >/dev/null 2>&1
   )
   openssl pkey -in "${jwt_dir}/signing.pem" -pubout -out "${jwt_dir}/public.pem" >/dev/null 2>&1
   openssl rand -hex 16 >"${jwt_dir}/kid"

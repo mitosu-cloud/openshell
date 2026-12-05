@@ -115,6 +115,22 @@ pub trait ProtocolBackend: CryptoBackend {
     fn import_keypair_pem(&self, pem: &str) -> Result<pki::KeyPair, rcgen::Error>;
     /// Import a persisted PKCS#8 DER private key using this backend.
     fn import_keypair_der(&self, der: &[u8]) -> Result<pki::KeyPair, rcgen::Error>;
+    /// Load the deterministic ML-DSA-87 signer used for replayable gateway credentials.
+    fn gateway_token_signer(
+        &self,
+        _pkcs8: &[u8],
+    ) -> Result<Arc<dyn jwt::managed::TokenSigner>, CryptoError> {
+        Err(CryptoError::UnsupportedPosture)
+    }
+    /// Verify the pure ML-DSA-87 signature over a JWS signing input.
+    fn verify_gateway_token(
+        &self,
+        _public: &[u8],
+        _input: &[u8],
+        _signature: &[u8],
+    ) -> Result<(), CryptoError> {
+        Err(CryptoError::UnsupportedPosture)
+    }
     /// JWT signing, verification, and JWK operations; claims validation stays in jsonwebtoken.
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider;
 }

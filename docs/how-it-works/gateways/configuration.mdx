@@ -573,8 +573,8 @@ When `gateway_jwt` is configured the gateway publishes two unauthenticated docum
 
 | Path | Contents |
 | --- | --- |
-| `/.well-known/jwks.json` | Single-key JWKS holding the Ed25519 public key and its `kid`. |
-| `/.well-known/openid-configuration` | OIDC-shaped discovery metadata: the exact expected `iss`, an absolute `jwks_uri`, and `EdDSA` as the only supported signing algorithm. |
+| `/.well-known/jwks.json` | Single-key JWKS holding the ML-DSA-87 public key (RFC 9964 `AKP`, with the public bytes in `pub`) and its `kid`. |
+| `/.well-known/openid-configuration` | OIDC-shaped discovery metadata: the exact expected `iss`, an absolute `jwks_uri`, and `ML-DSA-87` as the only supported signing algorithm. |
 
 The discovery document is OIDC-shaped rather than OIDC-compliant: `issuer` is the gateway identity (`openshell-gateway:<gateway_id>`), not the URL the document is served from. Verifiers compare `iss` against that value and must not infer trust from the document's location; the serving TLS connection is what authenticates the gateway. Both endpoints return `404` when `gateway_jwt` is not configured.
 

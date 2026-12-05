@@ -3902,6 +3902,7 @@ version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
 dependencies = [
+ "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
  "hybrid-array",
@@ -4378,7 +4379,6 @@ dependencies = [
  "chrono",
  "glob",
  "ipnet",
- "jsonwebtoken",
  "miette",
  "nix 0.29.0",
  "openshell-crypto",
@@ -4418,9 +4418,11 @@ name = "openshell-crypto"
 version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
+ "base64 0.22.1",
  "jsonwebtoken",
  "k8s-openapi",
  "kube",
+ "ml-dsa",
  "pem 3.0.6",
  "rcgen",
  "rustls",
@@ -4704,6 +4706,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower",
+ "uuid",
 ]
 
 [[package]]

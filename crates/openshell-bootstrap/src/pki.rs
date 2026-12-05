@@ -21,9 +21,9 @@ pub struct PkiBundle {
     pub server_key_pem: String,
     pub client_cert_pem: String,
     pub client_key_pem: String,
-    /// PKCS#8 PEM Ed25519 private key for minting per-sandbox JWTs.
+    /// PKCS#8 PEM ML-DSA-87 private key for minting per-sandbox JWTs.
     pub jwt_signing_key_pem: String,
-    /// SPKI PEM Ed25519 public key, paired with `jwt_signing_key_pem`.
+    /// SPKI PEM ML-DSA-87 public key, paired with `jwt_signing_key_pem`.
     pub jwt_public_key_pem: String,
     /// Stable identifier embedded in the `kid` header of every minted JWT.
     pub jwt_key_id: String,
@@ -102,7 +102,7 @@ pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
     let (client_cert_pem, client_key_pem) =
         issue_client("openshell-client", &ca_cert.into_issuer(ca_key))?;
 
-    // --- JWT signing key (Ed25519, used to mint per-sandbox identity tokens) ---
+    // --- JWT signing key (ML-DSA-87, used to mint per-sandbox identity tokens) ---
     let JwtKeyMaterial {
         signing_key_pem: jwt_signing_key_pem,
         public_key_pem: jwt_public_key_pem,

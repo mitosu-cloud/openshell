@@ -871,14 +871,14 @@ impl UpstreamProxyConfig {
 
 /// Gateway-minted sandbox JWT configuration.
 ///
-/// Points the gateway at the Ed25519 signing key (produced by `certgen`)
+/// Points the gateway at the ML-DSA-87 signing key (produced by `certgen`)
 /// and identifies the issuer string embedded in every minted token. The
 /// signing key never leaves the gateway process; the public key is loaded
 /// by the same gateway so it can validate its own tokens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayJwtConfig {
-    /// Path to the Ed25519 signing key (PKCS#8 PEM).
+    /// Path to the ML-DSA-87 signing key (PKCS#8 PEM).
     pub signing_key_path: PathBuf,
     /// Path to the matching public key (SPKI PEM).
     pub public_key_path: PathBuf,

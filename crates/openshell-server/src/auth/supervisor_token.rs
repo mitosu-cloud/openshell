@@ -5,7 +5,7 @@
 //! for the private assignment stream.
 //!
 //! The token is minted and verified by the launch-signing
-//! [`super::sandbox_jwt::SandboxSessionJwtAuthority`] with the same Ed25519
+//! [`super::sandbox_jwt::SandboxSessionJwtAuthority`] with the same ML-DSA-87
 //! key, key ID, and gateway identity as the sandbox session tokens, under a
 //! distinct profile (`typ`, subject, claims), so no sandbox, extension, user,
 //! or peer credential is accepted on the stream and the supervisor token is
@@ -15,8 +15,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jsonwebtoken::decode_header;
 use openshell_core::jwt::SUPERVISOR_JWT_TYPE;
+use openshell_crypto::jwt::managed::header as decode_header;
 use openshell_supervisor_control::HostIdentity;
 
 use super::authenticator::{AuthRejection, Authentication, Authenticator, bearer_credential};

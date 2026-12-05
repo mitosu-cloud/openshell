@@ -122,8 +122,40 @@ impl ProtocolBackend for AwsLc {
             Err(_) => MlDsa87Key::from_pkcs8(der),
         }
     }
+    fn gateway_token_signer(
+        &self,
+        pkcs8: &[u8],
+    ) -> Result<std::sync::Arc<dyn crate::jwt::managed::TokenSigner>, CryptoError> {
+        use ml_dsa::pkcs8::DecodePrivateKey as _;
+        let key = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_pkcs8_der(pkcs8)
+            .map_err(|_| CryptoError::Operation)?;
+        Ok(std::sync::Arc::new(key))
+    }
+    fn verify_gateway_token(
+        &self,
+        public: &[u8],
+        input: &[u8],
+        signature: &[u8],
+    ) -> Result<(), CryptoError> {
+        aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_87, public)
+            .verify(input, signature)
+            .map_err(|_| CryptoError::Authentication)
+    }
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider {
         &jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
+    }
+}
+
+// The deterministic FIPS 204 variant preserves a refresh successor's bytes across retries.
+impl crate::jwt::managed::TokenSigner for ml_dsa::SigningKey<ml_dsa::MlDsa87> {
+    fn sign(&self, input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        use ml_dsa::Signer as _;
+        let signature = self.try_sign(input).map_err(|_| CryptoError::Operation)?;
+        Ok(signature.encode().to_vec())
+    }
+    fn public_key(&self) -> Vec<u8> {
+        use ml_dsa::Keypair as _;
+        self.verifying_key().encode().to_vec()
     }
 }
 
