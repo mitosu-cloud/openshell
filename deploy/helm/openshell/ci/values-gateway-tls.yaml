@@ -26,6 +26,8 @@ grpcRoute:
   hostnames: []
 
 server:
+  tls:
+    requirePostQuantum: false
   # Envoy terminates TLS at the edge; the gateway listens plaintext behind it.
   disableTls: true
 

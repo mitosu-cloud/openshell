@@ -97,7 +97,7 @@ spec:
         - name: OPENSHELL_PEER_POD_LABELS
           value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s" (include "openshell.name" .) .Release.Name | quote }}
         {{- if not .Values.server.disableTls }}
-        {{- if gt (int (include "openshell.maxReplicas" .)) 1 }}
+        {{- if .Values.server.tls.requirePostQuantum }}
         - name: OPENSHELL_TLS_POST_QUANTUM
           value: "true"
         {{- end }}

@@ -242,6 +242,8 @@ tests:
     set:
       server:
         disableTls: true
+        tls:
+          requirePostQuantum: false
       gatewayConfig:
         openshell.drivers.kubernetes:
           supervisor_topology: gateway
