@@ -27,6 +27,13 @@ tonic = { workspace = true, features = ["channel", "tls-native-roots"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+openshell-crypto = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tempfile = "3"
+tokio-rustls = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true, features = ["server"] }
 tracing-subscriber = { workspace = true }
 
 [lints]

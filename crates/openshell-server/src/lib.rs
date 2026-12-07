@@ -697,6 +697,19 @@ pub async fn bootstrap_state(
         legacy_compute_driver_env_seen: _,
     } = startup;
 
+    let interceptor_transport =
+        openshell_gateway_interceptors::InterceptorTransport::from_gateway_policy(
+            config
+                .tls
+                .as_ref()
+                .is_some_and(|tls| tls.require_post_quantum),
+        );
+    openshell_gateway_interceptors::validate_configs_with_transport(
+        &config.gateway_interceptors,
+        interceptor_transport,
+    )
+    .map_err(|error| Error::config(format!("gateway interceptor configuration failed: {error}")))?;
+
     auth::descriptor_authz::init()
         .map_err(|error| Error::config(format!("invalid gRPC authorization metadata: {error}")))?;
 
@@ -830,7 +843,7 @@ pub async fn bootstrap_state(
             .as_ref()
             .and_then(|file| file.openshell.gateway.otlp.as_ref()),
     ));
-    let gateway_interceptors = if let Some(issuer) = extension_jwt_issuer.as_ref() {
+    let interceptor_tokens = if let Some(issuer) = extension_jwt_issuer.as_ref() {
         let mut slots = BTreeMap::new();
         for interceptor in &config.gateway_interceptors {
             let audience = interceptor.resolved_audience();
@@ -846,15 +859,21 @@ pub async fn bootstrap_state(
                 gateway_extension_credentials.push(credential);
             }
         }
-        openshell_gateway_interceptors::initialize_authenticated(
-            config.gateway_interceptors.clone(),
-            slots,
-        )
-        .await
+        Some(slots)
     } else {
-        openshell_gateway_interceptors::initialize(config.gateway_interceptors.clone()).await
-    }
-    .map_err(|e| Error::config(format!("gateway interceptor initialization failed: {e}")))?;
+        None
+    };
+    let gateway_interceptors = openshell_gateway_interceptors::initialize_with_transport(
+        config.gateway_interceptors.clone(),
+        interceptor_tokens,
+        interceptor_transport,
+    )
+    .await
+    .map_err(|error| {
+        Error::config(format!(
+            "gateway interceptor initialization failed: {error}"
+        ))
+    })?;
     // Push delivery needs the refresh to notice catalog changes, so only push
     // mode serves interceptor profiles from a cached snapshot.
     let provider_profile_sources = provider_profile_sources::ProviderProfileSources::from_config(

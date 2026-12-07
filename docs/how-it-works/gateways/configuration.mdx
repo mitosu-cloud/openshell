@@ -575,6 +575,13 @@ Each interceptor must also complete [extension protocol negotiation](/extensibil
 
 HTTPS interceptor endpoints use the platform trust store by default. Set `tls_ca_cert_path` to a PEM certificate bundle for a private CA; normal TLS hostname verification still applies. `audience` sets the exact audience for gateway-minted service tokens and defaults to `urn:openshell:extension:interceptor:<name>`. After authenticated `Describe` succeeds, the gateway treats a non-empty manifest `expected_audience` as a consistency assertion and refuses to start when it differs from the configured audience. A strict verifier may reject an incorrect audience before returning the manifest. When `gateway_jwt` is configured, network interceptors must use HTTPS and receive short-lived gateway-caller bearer credentials; local Unix sockets are also supported. Set `allow_insecure_transport = true` to keep a plaintext `http://` interceptor endpoint with no credential attached and a startup warning.
 
+When the gateway requires post-quantum TLS, every remote interceptor must use
+`https://` and set `tls_ca_cert_path` to its enrolled ML-DSA-87 issuing CA bundle.
+The connection requires TLS 1.3, X25519MLKEM768, AES-256-GCM, and HTTP/2.
+For a co-located interceptor, use an absolute `unix://` socket path in a private
+directory and run both processes under the same effective UID. The managed
+profile rejects `allow_insecure_transport`.
+
 ### Extension Token Verification Endpoints
 
 When `gateway_jwt` is configured the gateway publishes two unauthenticated documents that extension services use to verify OpenShell callers:

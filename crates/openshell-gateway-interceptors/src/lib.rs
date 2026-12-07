@@ -43,9 +43,34 @@ pub enum InterceptorError {
 
 pub type Result<T> = std::result::Result<T, InterceptorError>;
 
+/// Transport policy selected by the gateway for every configured interceptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterceptorTransport {
+    Compatible,
+    PostQuantum,
+}
+
+impl InterceptorTransport {
+    pub fn from_gateway_policy(require_post_quantum: bool) -> Self {
+        if require_post_quantum {
+            Self::PostQuantum
+        } else {
+            Self::Compatible
+        }
+    }
+}
+
 /// Validate static interceptor configuration without opening a transport.
 pub fn validate_configs(configs: &[GatewayInterceptorConfig]) -> Result<()> {
-    plan::validate_interceptor_configs(configs)
+    validate_configs_with_transport(configs, InterceptorTransport::Compatible)
+}
+
+/// Validate a gateway's transport policy before dialing any interceptor.
+pub fn validate_configs_with_transport(
+    configs: &[GatewayInterceptorConfig],
+    transport: InterceptorTransport,
+) -> Result<()> {
+    plan::validate_interceptor_configs(configs, transport)
 }
 
 pub(crate) type ExtensionChannel = InterceptedService<Channel, BearerTokenInterceptor>;
@@ -54,7 +79,7 @@ pub(crate) type ExtensionChannel = InterceptedService<Channel, BearerTokenInterc
 pub async fn initialize(
     configs: Vec<GatewayInterceptorConfig>,
 ) -> Result<Option<GatewayInterceptorRuntime>> {
-    initialize_configured(configs, None).await
+    initialize_with_transport(configs, None, InterceptorTransport::Compatible).await
 }
 
 /// Initialize gateway interceptors with rotating bearer-token slots.
@@ -65,16 +90,18 @@ pub async fn initialize_authenticated(
     configs: Vec<GatewayInterceptorConfig>,
     token_slots: BTreeMap<String, BearerTokenSlot>,
 ) -> Result<Option<GatewayInterceptorRuntime>> {
-    initialize_configured(configs, Some(token_slots)).await
+    initialize_with_transport(configs, Some(token_slots), InterceptorTransport::Compatible).await
 }
 
-async fn initialize_configured(
+/// Initialize interceptors under the gateway's configured transport policy.
+pub async fn initialize_with_transport(
     configs: Vec<GatewayInterceptorConfig>,
     token_slots: Option<BTreeMap<String, BearerTokenSlot>>,
+    transport: InterceptorTransport,
 ) -> Result<Option<GatewayInterceptorRuntime>> {
     if configs.is_empty() {
         return Ok(None);
     }
-    let runtime = GatewayInterceptorRuntime::build(configs, token_slots).await?;
+    let runtime = GatewayInterceptorRuntime::build(configs, token_slots, transport).await?;
     Ok(Some(runtime))
 }

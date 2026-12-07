@@ -1094,8 +1094,13 @@ fn validate_preflight_semantics(
         )
         .map_err(|error| miette::miette!("{error}"))?;
     }
-    openshell_gateway_interceptors::validate_configs(&gateway.interceptors)
-        .map_err(|error| miette::miette!("{error}"))?;
+    openshell_gateway_interceptors::validate_configs_with_transport(
+        &gateway.interceptors,
+        openshell_gateway_interceptors::InterceptorTransport::from_gateway_policy(
+            args.tls_post_quantum,
+        ),
+    )
+    .map_err(|error| miette::miette!("{error}"))?;
     let mut middleware_names = std::collections::HashSet::new();
     for middleware in &file.openshell.supervisor.middleware {
         let registration = openshell_core::proto::SupervisorMiddlewareService::try_from(middleware)
@@ -3689,6 +3694,43 @@ enable_loopback_service_http = false
         let (mut args, matches) = parse_with_args(&["openshell-gateway", "--disable-tls"]);
         merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
         assert!(super::validate_managed_tls(&args).is_err());
+    }
+
+    #[test]
+    fn interceptor_preflight_uses_the_effective_gateway_tls_profile() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("gateway.toml");
+        for (endpoint, managed, accepted) in [
+            ("http://127.0.0.1:18081", false, true),
+            ("http://127.0.0.1:18081", true, false),
+            ("https://interceptor.example", true, false),
+            ("unix:///run/private/policy.sock", true, true),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "[openshell]\nversion = 2\n[[openshell.gateway.interceptors]]\nname = 'policy'\ngrpc_endpoint = '{endpoint}'\n"
+                ),
+            ).unwrap();
+            let mut flags = vec!["openshell-gateway"];
+            if managed {
+                flags.push("--tls-post-quantum");
+            }
+            let (run, matches) = parse_with_args(&flags);
+            let result = super::run_config_preflight(
+                super::ConfigPreflightArgs {
+                    path: Some(path.clone()),
+                    ..Default::default()
+                },
+                run,
+                &matches,
+            );
+            assert_eq!(result.is_ok(), accepted, "{endpoint}: {result:?}");
+            if !accepted {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("category=malformed"), "{error}");
+            }
+        }
     }
 
     #[test]

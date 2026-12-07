@@ -35,6 +35,12 @@ cargo run -- \
   --gateway-endpoint http://127.0.0.1:8080
 ```
 
+For a managed gateway on the same host, run the example under the gateway's
+user account and use a Unix socket inside a directory with mode 0700.
+Pass `--listen unix:///run/openshell-governance/policy.sock` to the example and
+use the same URL in `grpc_endpoint`. The socket accepts connections from the
+same effective UID. The example's loopback TCP launcher is for development.
+
 At startup the example parses `policy.yaml`, converts it to the protobuf JSON
 shape used by sandbox creation, computes a canonical SHA-512 digest, and signs
 that digest as an ML-DSA-87 JWT. The interceptor adds that JWT to each governed

@@ -1325,7 +1325,7 @@ fn policy_update_annotations(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut listen: SocketAddr = "127.0.0.1:18081".parse()?;
+    let mut listen = "127.0.0.1:18081".to_string();
     let mut policy_path: Option<PathBuf> = None;
     let mut profiles_path: Option<PathBuf> = None;
     let mut gateway_endpoint: Option<String> = None;
@@ -1335,7 +1335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match arg.as_str() {
             "--listen" => {
                 let value = args.next().ok_or("--listen requires an address")?;
-                listen = value.parse()?;
+                listen = value;
             }
             "--policy" => {
                 let value = args.next().ok_or("--policy requires a path")?;
@@ -1361,7 +1361,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: governance-interceptor [--listen ADDR] [--policy FILE] [--profiles FILE_OR_DIR] [--gateway-endpoint URL] [--policy-watch-interval-ms MS]"
+                    "usage: governance-interceptor [--listen ADDR_OR_UNIX_URL] [--policy FILE] [--profiles FILE_OR_DIR] [--gateway-endpoint URL] [--policy-watch-interval-ms MS]"
                 );
                 return Ok(());
             }
@@ -1394,10 +1394,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy_watch_interval,
     );
 
+    #[cfg(unix)]
+    if let Some(path) = listen.strip_prefix("unix://") {
+        return serve_private_socket(Path::new(path), service).await;
+    }
+    let listen: SocketAddr = listen.parse()?;
     println!("governance interceptor listening on {listen}");
     Server::builder()
         .add_service(GatewayInterceptorServer::new(service))
         .serve(listen)
+        .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn serve_private_socket(
+    path: &Path,
+    service: GovernanceInterceptorService,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use openshell_core::external_driver_socket::{
+        SameUidUnixIncoming, SocketCleanup, bind_private,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = path
+        .parent()
+        .filter(|_| path.is_absolute())
+        .ok_or("the governance socket needs an absolute path")?;
+    let directory = tokio::fs::symlink_metadata(parent).await?;
+    if !directory.is_dir() || directory.permissions().mode() & 0o077 != 0 {
+        return Err("the governance socket directory must be private".into());
+    }
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => return Err("the governance socket path is already occupied".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let listener = bind_private(path)?;
+    let _cleanup = SocketCleanup::new(path.to_path_buf());
+    println!("governance interceptor listening on {}", path.display());
+    Server::builder()
+        .add_service(GatewayInterceptorServer::new(service))
+        .serve_with_incoming_shutdown(SameUidUnixIncoming::new(listener), async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
         .await?;
     Ok(())
 }

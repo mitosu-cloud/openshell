@@ -154,6 +154,37 @@ async fn connect_configured(
         .wrap_err("failed to connect to the gateway")
 }
 
+/// Open a local HTTP/2 channel and verify the peer UID on every connection.
+#[cfg(unix)]
+pub async fn connect_unix_same_uid(path: &Path) -> Result<Channel> {
+    let path = path.to_path_buf();
+    transport(Endpoint::from_static("http://[::]:50051"))
+        .connect_with_connector(service_fn(move |_: Uri| {
+            let path = path.clone();
+            async move {
+                let stream = tokio::net::UnixStream::connect(path).await?;
+                if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Unix socket peer has a different effective UID",
+                    ));
+                }
+                Ok(TokioIo::new(stream))
+            }
+        }))
+        .await
+        .into_diagnostic()
+        .wrap_err("failed to connect to the private Unix socket")
+}
+
+/// Managed Unix transport is unavailable on this platform.
+#[cfg(not(unix))]
+pub async fn connect_unix_same_uid(_path: &Path) -> Result<Channel> {
+    Err(miette::miette!(
+        "managed Unix sockets are unsupported on this platform"
+    ))
+}
+
 pub(crate) async fn supervisor_channel(
     endpoint: &str,
     ca: Option<&Path>,
