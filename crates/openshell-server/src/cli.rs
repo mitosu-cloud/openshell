@@ -1103,7 +1103,8 @@ fn validate_preflight_semantics(
     .map_err(|error| miette::miette!("{error}"))?;
     let mut middleware_names = std::collections::HashSet::new();
     for middleware in &file.openshell.supervisor.middleware {
-        let registration = openshell_core::proto::SupervisorMiddlewareService::try_from(middleware)
+        let registration = middleware
+            .registration(args.tls_post_quantum)
             .map_err(|error| miette::miette!("{error}"))?;
         openshell_supervisor_middleware::validate_registration_config(&registration)?;
         if !middleware_names.insert(registration.name) {

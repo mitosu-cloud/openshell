@@ -700,10 +700,25 @@ async fn refresh_extension_credentials_with_client(
         return Ok(HashMap::new());
     }
 
+    let managed: std::collections::HashSet<_> = services
+        .iter()
+        .filter(|service| service.require_post_quantum_transport)
+        .map(|service| service.name.as_str())
+        .collect();
+    for name in &managed {
+        store.require_post_quantum(name);
+    }
+    let mut request = tonic::Request::new(RefreshSandboxTokenRequest {
+        extension_service_names: names.clone(),
+    });
+    if !managed.is_empty() {
+        request.metadata_mut().insert(
+            crate::middleware::POST_QUANTUM_MIDDLEWARE_HEADER,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+    }
     let response = client
-        .refresh_sandbox_token(RefreshSandboxTokenRequest {
-            extension_service_names: names.clone(),
-        })
+        .refresh_sandbox_token(request)
         .await
         .into_diagnostic()
         .wrap_err("failed to refresh extension service credentials")?
@@ -750,8 +765,8 @@ async fn refresh_extension_credentials_with_client(
     }
 
     // Commit only after the gateway, Sandbox Protocol, and extension
-    // credentials have all been parsed and validated. The remaining updates
-    // repeat those validations but cannot fail for the validated inputs.
+    // credentials have all been parsed and validated. A concurrent transport
+    // upgrade can still refuse a compatibility credential without downgrading its slot.
     credentials.install_gateway_bearer(gateway_bearer);
     #[cfg(feature = "jwt")]
     if let Some(sandbox_slot) = credentials.inner.sandbox_bearer.as_ref() {
@@ -772,7 +787,13 @@ async fn refresh_extension_credentials_with_client(
     let mut selected = HashMap::with_capacity(validated.len());
     for (name, (token, expires_at_ms)) in validated {
         let slot = store
-            .install(&name, &token, expires_at_ms, now_ms)
+            .install_for_transport(
+                &name,
+                &token,
+                expires_at_ms,
+                now_ms,
+                managed.contains(name.as_str()),
+            )
             .into_diagnostic()
             .wrap_err("gateway returned an invalid extension credential")?;
         selected.insert(name, slot);
@@ -2066,6 +2087,13 @@ impl CachedOpenShellClient {
         &self,
         services: &[crate::proto::SupervisorMiddlewareService],
     ) -> Result<HashMap<String, BearerTokenSlot>> {
+        for service in services
+            .iter()
+            .filter(|service| service.require_post_quantum_transport)
+        {
+            self.extension_credentials
+                .require_post_quantum(&service.name);
+        }
         let names = authenticated_service_names(services);
         if names.is_empty() {
             return Ok(HashMap::new());
@@ -2100,11 +2128,16 @@ impl CachedOpenShellClient {
         if names.is_empty() || !self.extension_credentials.needs_refresh(&names, now_ms()) {
             return Ok(());
         }
-        let services = names
+        let services = self
+            .extension_credentials
+            .registered_transports()
             .into_iter()
-            .map(|name| crate::proto::SupervisorMiddlewareService {
-                name,
-                ..Default::default()
+            .map(|(name, require_post_quantum_transport)| {
+                crate::proto::SupervisorMiddlewareService {
+                    name,
+                    require_post_quantum_transport,
+                    ..Default::default()
+                }
             })
             .collect::<Vec<_>>();
         self.refresh_extension_credentials(&services)

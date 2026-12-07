@@ -506,6 +506,17 @@ pub struct MiddlewareServiceFileConfig {
     pub timeout: Option<String>,
 }
 
+impl MiddlewareServiceFileConfig {
+    pub(crate) fn registration(
+        &self,
+        require_post_quantum_transport: bool,
+    ) -> Result<SupervisorMiddlewareService, ConfigFileError> {
+        let mut registration = SupervisorMiddlewareService::try_from(self)?;
+        registration.require_post_quantum_transport = require_post_quantum_transport;
+        Ok(registration)
+    }
+}
+
 impl TryFrom<&MiddlewareServiceFileConfig> for SupervisorMiddlewareService {
     type Error = ConfigFileError;
 
@@ -552,6 +563,7 @@ impl TryFrom<&MiddlewareServiceFileConfig> for SupervisorMiddlewareService {
                     ToString::to_string,
                 ),
             allow_insecure_transport: config.allow_insecure_transport,
+            require_post_quantum_transport: false,
         })
     }
 }

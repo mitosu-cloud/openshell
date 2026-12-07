@@ -32,8 +32,8 @@ use crate::{
     apply_gateway_runtime_reload_failure, apply_policy_validation_failure,
     emit_policy_validation_failure, endpoint_status, enqueue_policy_status,
     gateway_policy_runtime_needs_reconciliation, initial_poll_disposition,
-    middleware_registry_needs_rebuild, next_poll_delay, ocsf_ctx,
-    provider_environment_is_installable, reconcile_middleware_registry,
+    install_builtin_middleware_registry, middleware_registry_needs_rebuild, next_poll_delay,
+    ocsf_ctx, provider_environment_is_installable, reconcile_middleware_registry,
     reload_gateway_configuration_runtime, retain_extension_credentials, run_policy_status_reporter,
     unchanged_policy_revision_candidate, unchanged_policy_revision_ready_to_ack,
 };
@@ -225,6 +225,25 @@ impl ConfigRuntime {
 
         let reloads_gateway_policy = self.reloads_gateway_policy;
         let mut policy_status = None;
+
+        // Retire old remote channels before an upgrade to the managed transport.
+        // A failed new handshake must not keep sending requests on a legacy channel,
+        // including a previously unauthenticated one.
+        if self
+            .middleware_services
+            .iter()
+            .any(|service| !service.require_post_quantum_transport)
+            && result
+                .supervisor_middleware_services
+                .iter()
+                .any(|service| service.require_post_quantum_transport)
+        {
+            install_builtin_middleware_registry(&ctx.opa_engine).await?;
+            ctx.extension_credentials
+                .retain(&std::collections::HashSet::new());
+            self.middleware_services.clear();
+            self.middleware_registry_status = MiddlewareRegistryStatus::NeedsReconciliation;
+        }
 
         // Reuse installed per-service credentials, rotating only when one is
         // missing or due. Rotation happens on the existing gateway channel and
@@ -4031,6 +4050,59 @@ mod tests {
                     .credentials_installed
             );
         }
+    }
+
+    #[tokio::test]
+    async fn failed_managed_middleware_upgrade_retires_the_old_registry_and_credentials() {
+        use openshell_core::proto::{
+            ConfigApplyOutcome, PolicySource, SupervisorMiddlewareService,
+        };
+        use tonic::service::Interceptor;
+
+        let mut initial =
+            settings_poll_result(Some(proto_policy_fixture()), 1, PolicySource::Sandbox);
+        initial.extension_authentication_enabled = true;
+        initial.supervisor_middleware_services = vec![SupervisorMiddlewareService {
+            name: "guard".into(),
+            grpc_endpoint: "http://previous.invalid".into(),
+            ..Default::default()
+        }];
+        let mut desired = initial.clone();
+        desired.config_revision += 1;
+        desired.supervisor_middleware_services[0].require_post_quantum_transport = true;
+        desired.supervisor_middleware_services[0].grpc_endpoint = "https://localhost:1".into();
+
+        let engine = Arc::new(OpaEngine::from_proto(&proto_policy_fixture()).unwrap());
+        let ctx = policy_poll_test_context(
+            engine,
+            LoadedPolicyOrigin::Gateway {
+                revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
+                has_last_valid_policy: true,
+            },
+            default_middleware_connector(),
+        );
+        let now = openshell_core::time::now_ms();
+        let old_slot = ctx
+            .extension_credentials
+            .install("guard", "legacy-fixture", now + 3_600_000, now)
+            .unwrap();
+        let generation = ctx.opa_engine.current_generation();
+        let (client, _polls, _reports) = scripted_policy_gateway();
+        let mut runtime = started_runtime(&ctx, &initial);
+        let result = apply_with_provider(&mut runtime, &ctx, &client, &desired).await;
+
+        assert_eq!(
+            result.outcome,
+            ConfigApplyOutcome::FailedRetainedLastKnownGood
+        );
+        assert_ne!(ctx.opa_engine.current_generation(), generation);
+        assert!(runtime.middleware_services.is_empty());
+        assert!(
+            old_slot
+                .interceptor()
+                .call(tonic::Request::new(()))
+                .is_err()
+        );
     }
 
     #[tokio::test]

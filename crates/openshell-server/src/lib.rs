@@ -697,12 +697,13 @@ pub async fn bootstrap_state(
         legacy_compute_driver_env_seen: _,
     } = startup;
 
+    let require_post_quantum = config
+        .tls
+        .as_ref()
+        .is_some_and(|tls| tls.require_post_quantum);
     let interceptor_transport =
         openshell_gateway_interceptors::InterceptorTransport::from_gateway_policy(
-            config
-                .tls
-                .as_ref()
-                .is_some_and(|tls| tls.require_post_quantum),
+            require_post_quantum,
         );
     openshell_gateway_interceptors::validate_configs_with_transport(
         &config.gateway_interceptors,
@@ -743,12 +744,24 @@ pub async fn bootstrap_state(
                 .supervisor
                 .middleware
                 .iter()
-                .map(openshell_core::proto::SupervisorMiddlewareService::try_from)
+                .map(|service| service.registration(require_post_quantum))
                 .collect::<std::result::Result<Vec<_>, _>>()
         })
         .transpose()
         .map_err(|error| Error::config(format!("middleware registration failed: {error}")))?
         .unwrap_or_default();
+    if require_post_quantum && !middleware_registrations.is_empty() {
+        if extension_jwt_issuer.is_none() {
+            return Err(Error::config(
+                "managed remote middleware requires gateway JWT signing",
+            ));
+        }
+        for registration in &middleware_registrations {
+            openshell_supervisor_middleware::validate_registration_config(registration).map_err(
+                |error| Error::config(format!("middleware registration failed: {error}")),
+            )?;
+        }
+    }
     let mut gateway_extension_credentials = Vec::new();
     let middleware_registry = Arc::new(
         if let Some(issuer) = extension_jwt_issuer.as_ref() {
