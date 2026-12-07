@@ -81,7 +81,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            build-essential ca-certificates cmake file musl-tools pkg-config
+            binutils build-essential ca-certificates cmake file musl-tools pkg-config
           rustup toolchain install 1.95.0 --profile minimal
           rustup target add --toolchain 1.95.0 \
             "${{ matrix.gnu_target }}" "${{ matrix.musl_target }}"
@@ -102,7 +102,9 @@ jobs:
           musl_linker_env="CARGO_TARGET_${MUSL_TARGET^^}_LINKER"
           musl_linker_env=${musl_linker_env//-/_}
           musl_cc_env="CC_${MUSL_TARGET//-/_}"
-          export "$musl_linker_env=musl-gcc"
+          # Rust supplies the musl start files and libc. Keep the native linker
+          # driver so its static PIE link does not request a runtime loader.
+          export "$musl_linker_env=cc"
           export "$musl_cc_env=musl-gcc"
           GIT_DIR=/nonexistent cargo +1.95.0 build --locked --release \
             --target "$GNU_TARGET" \
@@ -119,6 +121,13 @@ jobs:
         run: |
           supervisor="$CARGO_TARGET_DIR/$GNU_TARGET/release/openshell-supervisor"
           sandbox="$CARGO_TARGET_DIR/$MUSL_TARGET/release/openshell-sandbox"
+          sandbox_program_headers=$(readelf --program-headers --wide "$sandbox")
+          sandbox_dynamic_section=$(readelf --dynamic --wide "$sandbox")
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]' <<<"$sandbox_program_headers" \
+            || grep -Fq '(NEEDED)' <<<"$sandbox_dynamic_section"; then
+            echo "sandbox runtime depends on an ELF loader or shared library" >&2
+            exit 1
+          fi
           supervisor_version=$("$supervisor" --version)
           sandbox_version=$("$sandbox" --version)
           supervisor_description=$(file -b "$supervisor")
