@@ -2859,6 +2859,7 @@ mod tests {
             "hostkeyalias sandbox",
             "hostkeyalgorithms ssh-mldsa44-ed25519",
             "kexalgorithms mlkem768x25519-sha256",
+            "ciphers aes256-gcm@openssh.com",
             "userknownhostsfile /dev/null",
             "globalknownhostsfile /dev/null",
         ] {

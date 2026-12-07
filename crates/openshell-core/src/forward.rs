@@ -996,6 +996,7 @@ impl SandboxHostPin {
             "UpdateHostKeys=no",
             "HostKeyAlgorithms=ssh-mldsa44-ed25519",
             "KexAlgorithms=mlkem768x25519-sha256",
+            "Ciphers=aes256-gcm@openssh.com",
             "PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519",
             "PasswordAuthentication=no",
             "KbdInteractiveAuthentication=no",
@@ -1441,6 +1442,7 @@ mod tests {
             "StrictHostKeyChecking=yes",
             "HostKeyAlgorithms=ssh-mldsa44-ed25519",
             "KexAlgorithms=mlkem768x25519-sha256",
+            "Ciphers=aes256-gcm@openssh.com",
         ] {
             assert!(options.contains(&option), "missing {option}");
         }

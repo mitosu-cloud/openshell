@@ -120,6 +120,7 @@ fn ssh_server_init(
         ..Default::default()
     };
     config.preferred.key = vec![Algorithm::MlDsa44Ed25519].into();
+    config.preferred.cipher = vec![russh::cipher::AES_256_GCM].into();
     config.preferred.kex = vec![
         russh::kex::MLKEM768X25519_SHA256,
         russh::kex::EXTENSION_SUPPORT_AS_SERVER,
@@ -1723,6 +1724,19 @@ mod tests {
                 .await
                 .is_err()
             );
+            let mut weaker = russh::client::Config::default();
+            weaker.preferred.cipher = vec![russh::cipher::AES_128_CTR].into();
+            let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            assert!(
+                russh::client::connect_stream(
+                    Arc::new(weaker),
+                    stream,
+                    PinnedServerKey(fingerprint.clone()),
+                )
+                .await
+                .is_err()
+            );
+
             if portable {
                 use openshell_core::forward::{SandboxHostPin, sandbox_ssh_args, shell_escape};
                 let proxy = format!("nc -U {}", shell_escape(socket.to_str().unwrap()));
@@ -1742,6 +1756,8 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     let log = String::from_utf8_lossy(&output.stderr);
+                    assert!(log.contains("kex: client->server cipher: aes256-gcm@openssh.com"), "{log}");
+                    assert!(log.contains("kex: server->client cipher: aes256-gcm@openssh.com"), "{log}");
                     assert_eq!(log.contains("Authenticated to "), valid, "{log}");
                     assert_eq!(
                         log.contains("Host key verification failed"),
