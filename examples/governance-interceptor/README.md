@@ -171,13 +171,14 @@ interceptor running until you press Ctrl-C:
 ./smoke.sh
 ```
 
-To run the governance smoke test suite and stop the gateway when it completes:
+The launcher uses a local Docker daemon. To run the governance smoke test suite
+and stop the gateway when it completes:
 
 ```shell
 ./smoke.sh --test-suite
 ```
 
-The suite uses a gateway-signed JWT for the created sandbox identity to attempt
-an unsigned policy widening and a policy proposal. It verifies that both are
-denied, telemetry is accepted, and the active policy version and hash remain
-unchanged.
+The suite uses the gateway-issued sandbox session from the disposable Docker
+launch to attempt an unsigned policy widening and a policy proposal. It verifies
+that the gateway denies both requests, accepts telemetry and preserves the active
+policy version and hash.

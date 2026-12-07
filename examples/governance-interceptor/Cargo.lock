@@ -1952,6 +1952,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1993,7 +1994,6 @@ name = "openshell-governance-interceptor-example"
 version = "0.0.0"
 dependencies = [
  "h2",
- "jsonwebtoken",
  "noyalib",
  "openshell-core",
  "openshell-crypto",
