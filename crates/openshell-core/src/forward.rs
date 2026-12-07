@@ -923,26 +923,27 @@ pub fn shell_escape(value: &str) -> String {
     format!("'{escaped}'")
 }
 
+/// Local environment entry consumed by the SSH proxy in token mode.
+pub const SSH_PROXY_TOKEN_ENV: &str = "OPENSHELL_SSH_PROXY_TOKEN";
+
 /// Build the SSH `ProxyCommand` string used to tunnel to a sandbox.
 ///
 /// Every interpolated argument is shell-escaped so that server-supplied values
-/// (gateway URL, sandbox name, workspace, token, gateway name) cannot inject shell
+/// (gateway URL, sandbox name, workspace, gateway name) cannot inject shell
 /// metacharacters into the command that OpenSSH executes via `/bin/sh -c`.
 pub fn build_proxy_command(
     exe: &str,
     gateway_url: &str,
     sandbox_name: &str,
     workspace: &str,
-    token: &str,
     gateway_name: &str,
 ) -> String {
     format!(
-        "{} ssh-proxy --gateway {} --sandbox {} --workspace {} --token {} --gateway-name {}",
+        "{} ssh-proxy --gateway {} --sandbox {} --workspace {} --gateway-name {}",
         shell_escape(exe),
         shell_escape(gateway_url),
         shell_escape(sandbox_name),
         shell_escape(workspace),
-        shell_escape(token),
         shell_escape(gateway_name),
     )
 }
@@ -1382,7 +1383,6 @@ mod tests {
             "https://gw:443/connect",
             "x$(touch /tmp/pwn)x",
             "ws; touch /tmp/pwn",
-            "tok`id`",
             "gw-name",
         );
 
@@ -1401,7 +1401,7 @@ mod tests {
     fn build_proxy_command_empty_values_quote_rather_than_vanish() {
         // An empty value must become `''` rather than disappearing — otherwise
         // downstream argv splitting would misalign.
-        let cmd = build_proxy_command("exe", "gw", "", "", "tok", "name");
+        let cmd = build_proxy_command("exe", "gw", "", "", "name");
         assert!(cmd.contains("--sandbox ''"));
         assert!(cmd.contains("--workspace ''"));
     }
@@ -1413,12 +1413,11 @@ mod tests {
             "gw",
             "sb-123",
             "workspace-1",
-            "tok.456",
             "name_1",
         );
         assert_eq!(
             cmd,
-            "/usr/local/bin/openshell ssh-proxy --gateway gw --sandbox sb-123 --workspace workspace-1 --token tok.456 --gateway-name name_1"
+            "/usr/local/bin/openshell ssh-proxy --gateway gw --sandbox sb-123 --workspace workspace-1 --gateway-name name_1"
         );
     }
 

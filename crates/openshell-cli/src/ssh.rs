@@ -14,8 +14,8 @@ use miette::{IntoDiagnostic, Report, Result, WrapErr};
 use nix::sys::signal::Signal;
 use openshell_core::driver_mounts;
 use openshell_core::forward::{
-    ForwardSpec, SandboxHostPin, build_proxy_command, format_gateway_url, resolve_ssh_gateway, sandbox_ssh_args,
-    shell_escape, validate_ssh_session_response, write_forward_pid,
+    ForwardSpec, SSH_PROXY_TOKEN_ENV, SandboxHostPin, build_proxy_command, format_gateway_url,
+    resolve_ssh_gateway, sandbox_ssh_args, shell_escape, validate_ssh_session_response, write_forward_pid,
 };
 use openshell_core::proto::{
     CreateSshSessionRequest, GetSandboxRequest, SandboxPhase, SshRelayTarget, TcpForwardFrame,
@@ -115,6 +115,14 @@ struct SshSessionConfig {
     replica: Option<AsciiMetadataValue>,
 }
 
+impl SshSessionConfig {
+    fn ssh_command(&self) -> Command {
+        let mut command = ssh_base_command(&self.proxy_command, &self.host_pin);
+        command.env(SSH_PROXY_TOKEN_ENV, &self.token);
+        command
+    }
+}
+
 async fn ssh_session_config(
     server: &str,
     name: &str,
@@ -199,7 +207,6 @@ async fn ssh_session_config(
         &gateway_url,
         name,
         workspace,
-        &session.token,
         gateway_name,
     );
 
@@ -277,7 +284,7 @@ async fn exec_or_wait(command: Command, replace_process: bool) -> Result<i32> {
 }
 
 fn main_attach_command(session: &SshSessionConfig) -> Command {
-    let mut command = ssh_base_command(&session.proxy_command, &session.host_pin);
+    let mut command = session.ssh_command();
     if session.main_terminal {
         command.arg("-tt").arg("-o").arg("RequestTTY=force");
     } else {
@@ -747,8 +754,7 @@ pub async fn sandbox_forward(
     let session = ssh_session_config(server, name, tls, workspace, None).await?;
 
     let mut command = TokioCommand::from(ssh_forward_command(
-        &session.proxy_command,
-        &session.host_pin,
+        session.ssh_command(),
         &session.sandbox_id,
         spec,
     ));
@@ -822,13 +828,7 @@ pub async fn sandbox_forward(
 
 /// A forward must stay owned by the process we spawn so it can be reaped or
 /// tracked by PID. User SSH config may otherwise fork it into the background.
-fn ssh_forward_command(
-    proxy_command: &str,
-    pin: &SandboxHostPin,
-    sandbox_id: &str,
-    spec: &ForwardSpec,
-) -> Command {
-    let mut command = ssh_base_command(proxy_command, pin);
+fn ssh_forward_command(mut command: Command, sandbox_id: &str, spec: &ForwardSpec) -> Command {
     command
         .arg("-o")
         .arg("ForkAfterAuthentication=no")
@@ -1001,7 +1001,7 @@ async fn sandbox_exec_with_mode(
     }
 
     let session = ssh_session_config(server, name, tls, workspace, None).await?;
-    let mut ssh = ssh_base_command(&session.proxy_command, &session.host_pin);
+    let mut ssh = session.ssh_command();
 
     if tty {
         ssh.arg("-tt")
@@ -1301,7 +1301,7 @@ async fn ssh_tar_upload(
         UploadSource::FileList { .. } => dest_dir.to_string(),
     };
 
-    let ssh = ssh_upload_command(&session.proxy_command, &session.host_pin);
+    let ssh = ssh_upload_command(session.ssh_command());
     let plan = UploadPlan {
         destination_directory: dest_dir.to_string(),
         expected_destination: expected_destination.map(|(path, kind)| ExpectedDestination {
@@ -1321,8 +1321,7 @@ async fn ssh_tar_upload(
 /// Upload EOF marks a complete archive and the SSH exit status reports
 /// extraction, so the session must stay in the process we spawn. User SSH
 /// config may otherwise fork it into the background.
-fn ssh_upload_command(proxy_command: &str, pin: &SandboxHostPin) -> Command {
-    let mut command = ssh_base_command(proxy_command, pin);
+fn ssh_upload_command(mut command: Command) -> Command {
     command
         .arg("-o")
         .arg("ForkAfterAuthentication=no")
@@ -1585,7 +1584,7 @@ fn file_list_archive_prefix(local_path: &Path) -> Option<PathBuf> {
 /// file or a directory before streaming the tar archive. Stderr is inherited
 /// so the user still sees any diagnostic output from ssh itself.
 async fn ssh_run_capture_stdout(session: &SshSessionConfig, command: &str) -> Result<String> {
-    let mut ssh = ssh_base_command(&session.proxy_command, &session.host_pin);
+    let mut ssh = session.ssh_command();
     ssh.arg("-T")
         .arg("-o")
         .arg("RequestTTY=no")
@@ -1795,7 +1794,7 @@ async fn stream_sandbox_tar(
     tar_cmd: String,
     extract_into: &Path,
 ) -> Result<()> {
-    let mut ssh = ssh_base_command(&session.proxy_command, &session.host_pin);
+    let mut ssh = session.ssh_command();
     ssh.arg("-T")
         .arg("-o")
         .arg("RequestTTY=no")
@@ -2364,6 +2363,32 @@ pub async fn print_ssh_config(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssh_session_credential_stays_in_the_child_environment() {
+        let session = SshSessionConfig {
+            host_pin: test_pin(),
+            proxy_command: build_proxy_command("openshell", "https://gw.invalid", "room", "ws", "gw"),
+            sandbox_id: "id".to_string(),
+            sandbox_name: "room".to_string(),
+            gateway_url: "https://gw.invalid".to_string(),
+            token: "fixture-credential".to_string(),
+            main_terminal: false,
+            replica: None,
+        };
+        let command = main_attach_command(&session);
+        assert!(command.get_args().all(|arg| {
+            let arg = arg.to_string_lossy();
+            !arg.contains(&session.token) && !arg.contains("--token")
+        }));
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(name, _)| *name == SSH_PROXY_TOKEN_ENV)
+                .and_then(|(_, value)| value),
+            Some(std::ffi::OsStr::new(&session.token)),
+        );
+    }
+
     fn test_pin() -> SandboxHostPin {
         SandboxHostPin::parse("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap()
     }
@@ -2978,8 +3003,7 @@ mod tests {
     #[test]
     fn forward_ssh_command_overrides_user_multiplexing_and_forking() {
         let forward = ssh_forward_command(
-            "openshell ssh-proxy --sandbox demo",
-            &test_pin(),
+            ssh_base_command("openshell ssh-proxy --sandbox demo", &test_pin()),
             "sandbox-id",
             &ForwardSpec::new(18080),
         );
@@ -2995,7 +3019,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn upload_ssh_command_overrides_user_multiplexing_and_forking() {
-        let upload = ssh_upload_command("openshell ssh-proxy --sandbox demo", &test_pin());
+        let upload = ssh_upload_command(ssh_base_command(
+            "openshell ssh-proxy --sandbox demo",
+            &test_pin(),
+        ));
         let effective = effective_ssh_config(&upload, &[]);
         assert_connection_sharing_disabled(&effective);
         for expected in [

@@ -1019,12 +1019,12 @@ async fn handle_shell_connect(
         &gateway_url,
         &sandbox_name,
         &workspace,
-        &session.token,
         &app.gateway_name,
     );
     // Step 5: Build the SSH command.
     let mut command = std::process::Command::new("ssh");
     command
+        .env(SSH_PROXY_TOKEN_ENV, &session.token)
         .args(sandbox_ssh_args(&proxy_command, "ERROR", &host_pin))
         .arg("-tt")
         .arg("-o")
@@ -1152,7 +1152,6 @@ async fn handle_exec_command(
         &gateway_url,
         sandbox_name,
         workspace,
-        &session.token,
         &app.gateway_name,
     );
 
@@ -1161,7 +1160,8 @@ async fn handle_exec_command(
     // remote shell parses it correctly.
     let command_str = build_exec_command(command);
     let mut ssh = std::process::Command::new("ssh");
-    ssh.args(sandbox_ssh_args(&proxy_command, "ERROR", &host_pin))
+    ssh.env(SSH_PROXY_TOKEN_ENV, &session.token)
+        .args(sandbox_ssh_args(&proxy_command, "ERROR", &host_pin))
         .arg("-tt")
         .arg("-o")
         .arg("RequestTTY=force")
@@ -1222,8 +1222,8 @@ async fn handle_exec_command(
 
 // SSH utility functions are shared via openshell_core::forward.
 use openshell_core::forward::{
-    build_proxy_command, format_gateway_url, resolve_ssh_gateway, sandbox_ssh_args, shell_escape,
-    validate_ssh_session_response,
+    SSH_PROXY_TOKEN_ENV, build_proxy_command, format_gateway_url, resolve_ssh_gateway,
+    sandbox_ssh_args, shell_escape, validate_ssh_session_response,
 };
 
 fn build_exec_command(command: &[String]) -> String {
@@ -1614,7 +1614,6 @@ async fn start_port_forwards(
         &gateway_url,
         sandbox_name,
         workspace,
-        &session.token,
         gateway_name,
     );
 
@@ -1626,6 +1625,7 @@ async fn start_port_forwards(
 
         let mut command = std::process::Command::new("ssh");
         command
+            .env(SSH_PROXY_TOKEN_ENV, &session.token)
             .args(sandbox_ssh_args(&proxy_command, "ERROR", &host_pin))
             .arg("-o")
             .arg("ConnectTimeout=15")
