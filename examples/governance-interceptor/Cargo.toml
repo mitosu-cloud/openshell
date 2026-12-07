@@ -28,6 +28,10 @@ tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "fs", "sign
 tonic = { version = "0.14", features = ["transport"] }
 
 [dev-dependencies]
+h2 = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 
 [[bin]]

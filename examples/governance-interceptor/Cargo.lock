@@ -1992,6 +1992,7 @@ dependencies = [
 name = "openshell-governance-interceptor-example"
 version = "0.0.0"
 dependencies = [
+ "h2",
  "jsonwebtoken",
  "noyalib",
  "openshell-core",
@@ -2002,9 +2003,12 @@ dependencies = [
  "prost-reflect",
  "prost-types",
  "rcgen",
+ "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "zeroize",

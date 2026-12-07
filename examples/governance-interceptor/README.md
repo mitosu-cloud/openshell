@@ -41,6 +41,27 @@ Pass `--listen unix:///run/openshell-governance/policy.sock` to the example and
 use the same URL in `grpc_endpoint`. The socket accepts connections from the
 same effective UID. The example's loopback TCP launcher is for development.
 
+To propagate policy changes to existing sandboxes on a managed gateway, give
+the interceptor a gateway client identity authorized to list and update those
+sandboxes. Use the gateway's TLS hostname and the enrolled ML-DSA-87 issuing CA.
+
+```shell
+cargo run --bin governance-interceptor -- \
+  --listen unix:///run/openshell-governance/policy.sock \
+  --policy policy.yaml \
+  --profiles profiles \
+  --gateway-endpoint https://gateway.example:8443 \
+  --gateway-ca /etc/openshell/trust/gateway-ca.pem \
+  --gateway-client-cert /etc/openshell/governance/client.pem \
+  --gateway-client-key /etc/openshell/governance/client.key
+```
+
+The HTTPS connection requires an ML-DSA-87 client certificate, TLS 1.3,
+X25519MLKEM768, AES-256-GCM and HTTP/2. Each policy propagation reads the TLS
+files again, so the service can pick up renewed certificates. Plain HTTP is
+limited to numeric loopback addresses for development and accepts no TLS
+options.
+
 At startup the example parses `policy.yaml`, converts it to the protobuf JSON
 shape used by sandbox creation, computes a canonical SHA-512 digest, and signs
 that digest as an ML-DSA-87 JWT. The interceptor adds that JWT to each governed

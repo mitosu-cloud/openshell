@@ -3,6 +3,7 @@
 
 mod policy_hash;
 mod proto_json;
+mod reload_gateway;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -32,10 +33,11 @@ use prost::Message as _;
 use prost_types::ListValue;
 use prost_types::{Struct, Value as ProtoValue, value::Kind};
 use proto_json::{decode_message_to_json, encode_json_to_message};
+use reload_gateway::ReloadGateway;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 use tonic::Code;
-use tonic::transport::{Channel, Server};
+use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
 const POLICY_SIGNATURE_ANNOTATION: &str = "openshell.nvidia.com/policy-signature";
@@ -1141,7 +1143,7 @@ fn proto_value_to_json(value: &ProtoValue) -> Value {
 fn spawn_policy_watch_worker(
     service: GovernanceInterceptorService,
     policy_path: PathBuf,
-    gateway_endpoint: Option<String>,
+    gateway: Option<ReloadGateway>,
     interval: Duration,
 ) {
     tokio::spawn(async move {
@@ -1184,9 +1186,9 @@ fn spawn_policy_watch_worker(
             };
 
             println!("reloaded governance policy {}", policy_state.policy_hash);
-            if let Some(endpoint) = gateway_endpoint.as_deref() {
+            if let Some(gateway) = &gateway {
                 if let Err(err) =
-                    propagate_policy_to_running_sandboxes(endpoint, &policy_state).await
+                    propagate_policy_to_running_sandboxes(gateway, &policy_state).await
                 {
                     eprintln!("failed to propagate governance policy reload: {err}");
                 }
@@ -1208,15 +1210,10 @@ async fn policy_file_fingerprint(path: &Path) -> Result<(SystemTime, u64), Strin
 }
 
 async fn propagate_policy_to_running_sandboxes(
-    gateway_endpoint: &str,
+    gateway: &ReloadGateway,
     policy_state: &PolicyState,
 ) -> Result<(), String> {
-    let channel = Channel::from_shared(gateway_endpoint.to_string())
-        .map_err(|err| format!("invalid gateway endpoint {gateway_endpoint}: {err}"))?
-        .connect()
-        .await
-        .map_err(|err| format!("connect to gateway {gateway_endpoint} failed: {err}"))?;
-    let mut client = OpenShellClient::new(channel);
+    let mut client = OpenShellClient::new(gateway.connect().await?);
     let mut page_token = String::new();
     let correlation_id = format!("{}:{}", RELOAD_CORRELATION_PREFIX, now_secs());
     loop {
@@ -1329,6 +1326,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut policy_path: Option<PathBuf> = None;
     let mut profiles_path: Option<PathBuf> = None;
     let mut gateway_endpoint: Option<String> = None;
+    let mut gateway_ca_path = None;
+    let mut gateway_client_cert_path = None;
+    let mut gateway_client_key_path = None;
     let mut policy_watch_interval = Duration::from_millis(DEFAULT_POLICY_WATCH_INTERVAL_MS);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1349,6 +1349,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let value = args.next().ok_or("--gateway-endpoint requires a URL")?;
                 gateway_endpoint = Some(value);
             }
+            "--gateway-ca" => {
+                gateway_ca_path = Some(PathBuf::from(
+                    args.next().ok_or("--gateway-ca requires a path")?,
+                ));
+            }
+            "--gateway-client-cert" => {
+                gateway_client_cert_path = Some(PathBuf::from(
+                    args.next().ok_or("--gateway-client-cert requires a path")?,
+                ));
+            }
+            "--gateway-client-key" => {
+                gateway_client_key_path = Some(PathBuf::from(
+                    args.next().ok_or("--gateway-client-key requires a path")?,
+                ));
+            }
             "--policy-watch-interval-ms" => {
                 let value = args
                     .next()
@@ -1361,7 +1376,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: governance-interceptor [--listen ADDR_OR_UNIX_URL] [--policy FILE] [--profiles FILE_OR_DIR] [--gateway-endpoint URL] [--policy-watch-interval-ms MS]"
+                    "usage: governance-interceptor [--listen ADDR_OR_UNIX_URL] [--policy FILE] [--profiles FILE_OR_DIR] [--gateway-endpoint URL [--gateway-ca FILE --gateway-client-cert FILE --gateway-client-key FILE]] [--policy-watch-interval-ms MS]"
                 );
                 return Ok(());
             }
@@ -1369,14 +1384,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let gateway = ReloadGateway::from_options(
+        gateway_endpoint,
+        gateway_ca_path,
+        gateway_client_cert_path,
+        gateway_client_key_path,
+    )?;
     let policy_path = policy_path.unwrap_or_else(default_policy_path);
     let policy_yaml = tokio::fs::read_to_string(&policy_path).await?;
     let profiles_path = profiles_path.unwrap_or_else(default_profiles_path);
     let service =
         GovernanceInterceptorService::from_policy_and_profiles_path(&policy_yaml, profiles_path)?;
 
-    if let Some(endpoint) = &gateway_endpoint {
-        println!("policy reload propagation enabled through gateway endpoint {endpoint}");
+    if gateway.is_some() {
+        println!("policy reload propagation to existing sandboxes enabled");
     } else {
         println!("policy reload propagation disabled; --gateway-endpoint was not provided");
     }
@@ -1387,12 +1408,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         service.current_policy_state().policy_hash,
         policy_path.display()
     );
-    spawn_policy_watch_worker(
-        service.clone(),
-        policy_path,
-        gateway_endpoint,
-        policy_watch_interval,
-    );
+    spawn_policy_watch_worker(service.clone(), policy_path, gateway, policy_watch_interval);
 
     #[cfg(unix)]
     if let Some(path) = listen.strip_prefix("unix://") {
