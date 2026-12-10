@@ -94,11 +94,17 @@ jobs:
           cache-workspace-crates: "true"
           cache-bin: "false"
 
+      - name: Verify managed gateway and sandbox TLS
+        run: bash scripts/verify-runtime-control-tls.sh
+
       - name: Build exact runtime binaries
         env:
           GNU_TARGET: ${{ matrix.gnu_target }}
           MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
+          source_revision=$(git rev-parse HEAD)
+          version=$(cargo +1.95.0 metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "openshell-core").version')
+          export OPENSHELL_GIT_VERSION="${version}+g${source_revision}"
           musl_linker_env="CARGO_TARGET_${MUSL_TARGET^^}_LINKER"
           musl_linker_env=${musl_linker_env//-/_}
           musl_cc_env="CC_${MUSL_TARGET//-/_}"
@@ -116,6 +122,7 @@ jobs:
       - name: Verify and stage runtime binaries
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
           GNU_TARGET: ${{ matrix.gnu_target }}
           MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
@@ -135,8 +142,8 @@ jobs:
           printf '%s\n' "$supervisor_version" "$sandbox_version"
           printf '%s: %s\n' "$supervisor" "$supervisor_description"
           printf '%s: %s\n' "$sandbox" "$sandbox_description"
-          [[ "$supervisor_version" == openshell-supervisor\ * ]]
-          [[ "$sandbox_version" == openshell-sandbox\ * ]]
+          [[ "$supervisor_version" == "openshell-supervisor "*"+g$SOURCE_SHA" ]]
+          [[ "$sandbox_version" == "openshell-sandbox "*"+g$SOURCE_SHA" ]]
           [[ "$supervisor_description" == *"dynamically linked"* ]]
           [[ "$sandbox_description" != *"dynamically linked"* ]]
           [[ "$sandbox_description" == *"statically linked"* \
@@ -217,7 +224,7 @@ jobs:
             reference="$repository@$digest"
             version=$(docker run --rm --pull=always --network=none \
               --platform "linux/$ARCHITECTURE" "$reference" --version)
-            [[ "$version" == "openshell-$component "* ]]
+            [[ "$version" == "openshell-$component "*"+g$SOURCE_SHA" ]]
             identity=$(docker image inspect "$reference" \
               --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}')
             [[ "$identity" == "linux/$ARCHITECTURE $SOURCE_SHA" ]]
