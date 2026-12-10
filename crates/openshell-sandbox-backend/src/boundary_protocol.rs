@@ -389,7 +389,7 @@ pub fn generate_sandbox_tls_material(
     session_id: SandboxSessionId,
 ) -> Result<SandboxTlsMaterial, BackendError> {
     let server_name = format!("sandbox.{session_id}.openshell.internal");
-    let ca_key = openshell_crypto::pki::generate_keypair_for(&rcgen::PKCS_ED25519)
+    let ca_key = openshell_crypto::pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87)
         .map_err(|error| BackendError::Descriptor(format!("generate sandbox CA key: {error}")))?;
     let mut ca_params = CertificateParams::default();
     ca_params.not_before = rcgen::date_time_ymd(1975, 1, 1);
@@ -404,7 +404,7 @@ pub fn generate_sandbox_tls_material(
     })?;
 
     let sandbox_key =
-        openshell_crypto::pki::generate_keypair_for(&rcgen::PKCS_ED25519).map_err(|error| {
+        openshell_crypto::pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).map_err(|error| {
             BackendError::Descriptor(format!("generate sandbox TLS server key: {error}"))
         })?;
     let mut sandbox_params = CertificateParams::new(vec![server_name.clone()])
@@ -415,6 +415,7 @@ pub fn generate_sandbox_tls_material(
         .distinguished_name
         .push(DnType::CommonName, "OpenShell sandbox runtime");
     sandbox_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    sandbox_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     let sandbox = openshell_crypto::pki::signed_by(sandbox_params, &sandbox_key, &ca, &ca_key)
         .map_err(|error| {
             BackendError::Descriptor(format!("sign sandbox TLS server certificate: {error}"))

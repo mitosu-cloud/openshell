@@ -439,6 +439,10 @@ fn build_server_config(files: &TlsConfig) -> Result<Arc<ServerConfig>> {
             .map_err(|e| Error::tls(format!("failed to create TLS config: {e}")))?
     };
 
+    if files.require_post_quantum {
+        config.send_tls13_tickets = 0;
+    }
+
     config
         .alpn_protocols
         .extend([b"h2".to_vec(), b"http/1.1".to_vec()]);
@@ -561,8 +565,10 @@ mod tests {
         std::fs::write(&files.key_path, &bundle.server_key_pem).unwrap();
         std::fs::write(dir.join("ca"), &bundle.ca_cert_pem).unwrap();
         let listener = TlsAcceptor::from_config(&files).unwrap();
+        assert_eq!(listener.config.load().send_tls13_tickets, 0);
         listener.reload().unwrap();
         let current = listener.config.load_full();
+        assert_eq!(current.send_tls13_tickets, 0);
         let provider = current.crypto_provider();
         assert_eq!(provider.cipher_suites.len(), 1);
         assert_eq!(
@@ -602,6 +608,7 @@ mod tests {
         .expect("failed to build server config");
 
         let config = acceptor.config.load();
+        assert!(config.send_tls13_tickets > 0);
         assert!(config.alpn_protocols.contains(&b"h2".to_vec()));
         assert!(config.alpn_protocols.contains(&b"http/1.1".to_vec()));
     }

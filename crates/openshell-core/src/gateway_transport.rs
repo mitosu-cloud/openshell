@@ -58,7 +58,7 @@ fn config_with_roots(
             .with_protocol_versions(&[&rustls::version::TLS13])
             .into_diagnostic()?
             .with_root_certificates(roots);
-    let config = if let Some((cert_pem, key_pem)) = client_identity {
+    let mut config = if let Some((cert_pem, key_pem)) = client_identity {
         builder
             .with_client_auth_cert(
                 certificates(cert_pem, check_gateway_certificate)?,
@@ -68,6 +68,7 @@ fn config_with_roots(
     } else {
         builder.with_no_client_auth()
     };
+    config.resumption = rustls::client::Resumption::disabled();
     Ok(config)
 }
 
@@ -241,12 +242,65 @@ mod tests {
     use super::*;
     use crate::proto::{HealthRequest, open_shell_client::OpenShellClient};
     use openshell_crypto::pki;
+    use rustls::HandshakeKind;
     use rustls::crypto::aws_lc_rs::cipher_suite::{
         TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384,
     };
     use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tonic::codegen::{Bytes, http};
+
+    #[tokio::test]
+    async fn managed_client_authenticates_each_connection_even_when_tickets_are_offered() {
+        let ca_key = pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = pki::self_signed(ca_params, &ca_key).unwrap();
+        let key = pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        let params = rcgen::CertificateParams::new(vec!["gateway.test".into()]).unwrap();
+        let cert = pki::signed_by(params, &key, &ca, &ca_key).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(gateway_provider().unwrap())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der().unwrap()).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+
+        let managed = client_config(ca.pem().as_bytes(), None).unwrap();
+        let mut resumable = managed.clone();
+        resumable.resumption = rustls::client::Resumption::default();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (config, second) in [
+                (managed, HandshakeKind::Full),
+                (resumable, HandshakeKind::Resumed),
+            ] {
+                let connector = TlsConnector::from(Arc::new(config));
+                for expected in [HandshakeKind::Full, second] {
+                    let (client, server) = tokio::io::duplex(16 * 1024);
+                    let client = async {
+                        let name = ServerName::try_from("gateway.test").unwrap();
+                        let mut stream = connector.connect(name, client).await.unwrap();
+                        assert_eq!(stream.read_u8().await.unwrap(), 7);
+                        assert_eq!(stream.get_ref().1.handshake_kind(), Some(expected));
+                    };
+                    let server = async {
+                        let mut stream = acceptor.accept(server).await.unwrap();
+                        stream.write_u8(7).await.unwrap();
+                        stream.flush().await.unwrap();
+                    };
+                    tokio::join!(client, server);
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn supervisor_authenticates_the_gateway_before_sending_rpc_data() {
