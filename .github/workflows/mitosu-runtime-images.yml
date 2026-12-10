@@ -366,9 +366,11 @@ jobs:
               images: $images
             }' > "$report"
           chmod 0444 "$report"
-          printf 'path=%s\n' "$report" >> "$GITHUB_OUTPUT"
-          printf 'supervisor_digest=%s\n' "$(jq -er '.images.supervisor.index_digest' "$report")" >> "$GITHUB_OUTPUT"
-          printf 'sandbox_digest=%s\n' "$(jq -er '.images.sandbox.index_digest' "$report")" >> "$GITHUB_OUTPUT"
+          {
+            printf 'path=%s\n' "$report"
+            printf 'supervisor_digest=%s\n' "$(jq -er '.images.supervisor.index_digest' "$report")"
+            printf 'sandbox_digest=%s\n' "$(jq -er '.images.sandbox.index_digest' "$report")"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Attest supervisor image provenance
         id: supervisor-provenance
@@ -413,7 +415,8 @@ jobs:
           test -n "$SANDBOX_ATTESTATION_ID"
           for component in supervisor sandbox; do
             reference=$(jq -er --arg component "$component" '.images[$component].index_reference' "$REPORT_PATH")
-            gh attestation verify "oci://$reference" --owner "$GITHUB_REPOSITORY_OWNER"
+            gh attestation verify "oci://$reference" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" --signer-digest "$GITHUB_WORKFLOW_SHA"
           done
           chmod u+w "$REPORT_PATH"
           jq -S \
