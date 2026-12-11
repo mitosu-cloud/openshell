@@ -195,6 +195,7 @@ jobs:
           done
 
       - name: Smoke-test exact architecture digests
+        shell: bash
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -209,12 +210,24 @@ jobs:
             digest=$(jq -er '.["containerimage.digest"]' "$RUNNER_TEMP/$component-metadata.json")
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
             reference="$repository@$digest"
-            version=$(docker run --rm --pull=always --network=none \
-              --platform "linux/$ARCHITECTURE" "$reference" --version)
+            executable="/openshell-$component"
+            docker pull --platform "linux/$ARCHITECTURE" "$reference"
+            docker image inspect "$reference" | jq -e --arg arch "$ARCHITECTURE" \
+              --arg source "$SOURCE_SHA" --arg executable "$executable" '
+                length == 1 and (.[0] | .Os == "linux" and .Architecture == $arch
+                  and .Config.Labels["org.opencontainers.image.revision"] == $source
+                  and .Config.Entrypoint == [$executable] and (.Config.Cmd // []) == []
+                  and .Config.User == "65532:65532")
+              ' >/dev/null
+            (
+              container=$(docker create --pull=never --platform "linux/$ARCHITECTURE" "$reference")
+              trap 'docker rm "$container" >/dev/null' EXIT
+              tested="deploy/docker/.build/prebuilt-binaries/$ARCHITECTURE$executable"
+              docker cp "$container:$executable" - | tar -xO | cmp - "$tested"
+            )
+            version=$(docker run --rm --pull=never --network=none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges --platform "linux/$ARCHITECTURE" "$reference" --version)
             [[ "$version" == "openshell-$component "*"+g$SOURCE_SHA" ]]
-            identity=$(docker image inspect "$reference" \
-              --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}')
-            [[ "$identity" == "linux/$ARCHITECTURE $SOURCE_SHA" ]]
             images=$(jq -c --arg component "$component" --arg digest "$digest" \
               '. + {($component): $digest}' <<<"$images")
           done
