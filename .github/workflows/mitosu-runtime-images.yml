@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       release_tag:
-        description: Immutable lowercase image tag component
+        description: Lowercase release identifier for the image report
         required: true
         type: string
 
@@ -155,6 +155,9 @@ jobs:
           sha256sum "$supervisor" "$sandbox"
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver: docker-container
+          driver-opts: image=docker.io/moby/buildkit@sha256:1f8167fcb0eca5b7126353d35299386945cbb8949cc516c592a49f80cfce4fa2 # v0.32.0
 
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -163,23 +166,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Refuse existing architecture tags
-        env:
-          ARCHITECTURE: ${{ matrix.architecture }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          for repository in "$SUPERVISOR_REPOSITORY" "$SANDBOX_REPOSITORY"; do
-            reference="$repository:$RELEASE_TAG-$ARCHITECTURE"
-            if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
-              echo "refusing to overwrite $reference" >&2
-              exit 1
-            fi
-          done
-
       - name: Build and push architecture images
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           for component in supervisor sandbox; do
@@ -187,7 +176,6 @@ jobs:
               supervisor) repository="$SUPERVISOR_REPOSITORY" ;;
               sandbox) repository="$SANDBOX_REPOSITORY" ;;
             esac
-            reference="$repository:$RELEASE_TAG-$ARCHITECTURE"
             metadata="$RUNNER_TEMP/$component-metadata.json"
             docker buildx build \
               --platform "linux/$ARCHITECTURE" \
@@ -195,12 +183,11 @@ jobs:
               --target "$component" \
               --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
               --label org.opencontainers.image.revision="$SOURCE_SHA" \
-              --tag "$reference" \
               --cache-from "type=gha,scope=mitosu-$component-$ARCHITECTURE" \
               --cache-to "type=gha,mode=max,scope=mitosu-$component-$ARCHITECTURE" \
               --provenance=false \
               --metadata-file "$metadata" \
-              --push \
+              --output "type=image,name=$repository,push=true,push-by-digest=true,name-canonical=true" \
               .
             digest=$(jq -er '.["containerimage.digest"]' "$metadata")
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
@@ -267,6 +254,13 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver: docker-container
+          driver-opts: image=docker.io/moby/buildkit@sha256:1f8167fcb0eca5b7126353d35299386945cbb8949cc516c592a49f80cfce4fa2 # v0.32.0
+
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: '1.4.0'
 
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -291,6 +285,8 @@ jobs:
           verify_index() {
             jq -e --arg amd64 "$1" --arg arm64 "$2" '
               .schemaVersion == 2
+              and (.mediaType == "application/vnd.oci.image.index.v1+json"
+                or .mediaType == "application/vnd.docker.distribution.manifest.list.v2+json")
               and ([.manifests[] | {os: .platform.os, architecture: .platform.architecture, digest}]
                 | sort_by(.architecture)) == [
                   {os: "linux", architecture: "amd64", digest: $amd64},
@@ -314,21 +310,20 @@ jobs:
             [supervisor]="$SUPERVISOR_REPOSITORY"
             [sandbox]="$SANDBOX_REPOSITORY"
           )
+          index_dir=$(mktemp -d "$RUNNER_TEMP/control-indexes.XXXXXXXX")
+          trap 'rm -r -- "$index_dir"' EXIT
           declare -A amd64_digests arm64_digests index_digests
           for component in supervisor sandbox; do
             repository=${repositories[$component]}
-            if docker buildx imagetools inspect "$repository:$RELEASE_TAG" >/dev/null 2>&1; then
-              echo "refusing to overwrite $repository:$RELEASE_TAG" >&2
-              exit 1
-            fi
             amd64_digest=$(jq -er --arg component "$component" '.images[$component]' \
               "$RUNNER_TEMP/tested/openshell-runtime-tested-amd64/amd64.json")
             arm64_digest=$(jq -er --arg component "$component" '.images[$component]' \
               "$RUNNER_TEMP/tested/openshell-runtime-tested-arm64/arm64.json")
             index=$(docker buildx imagetools create --dry-run "$repository@$amd64_digest" "$repository@$arm64_digest")
-            verify_index "$amd64_digest" "$arm64_digest" <<<"$index"
-            # Hash the image index without the newline added by Buildx's display.
-            checksum=$(printf '%s' "$index" | sha256sum)
+            # Store the index without the newline added by Buildx's display.
+            printf '%s' "$index" > "$index_dir/$component.json"
+            verify_index "$amd64_digest" "$arm64_digest" < "$index_dir/$component.json"
+            checksum=$(sha256sum "$index_dir/$component.json")
             index_digests[$component]="sha256:${checksum%% *}"
             amd64_digests[$component]=$amd64_digest
             arm64_digests[$component]=$arm64_digest
@@ -340,15 +335,10 @@ jobs:
             repository=${repositories[$component]}
             amd64_digest=${amd64_digests[$component]}
             arm64_digest=${arm64_digests[$component]}
-            final_reference="$repository:$RELEASE_TAG"
             index_digest=${index_digests[$component]}
-            docker buildx imagetools create --tag "$final_reference" \
-              "$repository@$amd64_digest" "$repository@$arm64_digest"
-            published_digest=$(docker buildx imagetools inspect \
-              --format '{{json .Manifest}}' "$final_reference" | jq -er '.digest')
-            [[ "$published_digest" == "$index_digest" ]]
-            docker buildx imagetools inspect --raw "$repository@$index_digest" \
-              | verify_index "$amd64_digest" "$arm64_digest"
+            oras manifest push "$repository@$index_digest" "$index_dir/$component.json"
+            oras manifest fetch "$repository@$index_digest" --output "$index_dir/$component.registry.json"
+            cmp "$index_dir/$component.json" "$index_dir/$component.registry.json"
             images=$(jq -c \
               --arg component "$component" \
               --arg repository "$repository" \
