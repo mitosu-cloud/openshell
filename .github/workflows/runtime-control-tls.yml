@@ -1,6 +1,8 @@
 name: Runtime control TLS
 
 on:
+  push:
+    branches: [security/post-quantum]
   pull_request:
     branches: [mitosu-main]
   merge_group:
