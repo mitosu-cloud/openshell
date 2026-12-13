@@ -4,7 +4,9 @@
 
 use hyper_util::rt::TokioIo;
 use miette::{IntoDiagnostic, Result, WrapErr};
-use openshell_crypto::tls::{check_gateway_ca, check_gateway_certificate, gateway_provider};
+use openshell_crypto::tls::{
+    check_gateway_ca, check_gateway_certificate, gateway_provider, with_gateway_server_roots,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use std::{io, net::IpAddr, path::Path, sync::Arc, time::Duration};
 use tokio::net::TcpStream;
@@ -56,8 +58,8 @@ fn config_with_roots(
     let builder =
         rustls::ClientConfig::builder_with_provider(gateway_provider().into_diagnostic()?)
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .into_diagnostic()?
-            .with_root_certificates(roots);
+            .into_diagnostic()?;
+    let builder = with_gateway_server_roots(builder, roots).into_diagnostic()?;
     let mut config = if let Some((cert_pem, key_pem)) = client_identity {
         builder
             .with_client_auth_cert(
@@ -317,22 +319,41 @@ mod tests {
         std::fs::write(&ca_path, ca.pem()).unwrap();
         let name = "supervisor-gateway.test";
         let aes256 = TLS13_AES_256_GCM_SHA384;
-        for (group, cipher, name, alpn, accepted) in [
-            (X25519MLKEM768, aes256, name, true, true),
-            (X25519MLKEM768, TLS13_AES_128_GCM_SHA256, name, true, false),
-            (X25519, aes256, name, true, false),
-            (X25519MLKEM768, aes256, "wrong-name.test", true, false),
-            (X25519MLKEM768, aes256, name, false, false),
+        let classical = pki::generate_simple_self_signed(vec!["extra.test".into()]).unwrap();
+        for (group, cipher, name, alpn, extra, accepted) in [
+            (X25519MLKEM768, aes256, name, true, None, true),
+            (
+                X25519MLKEM768,
+                TLS13_AES_128_GCM_SHA256,
+                name,
+                true,
+                None,
+                false,
+            ),
+            (X25519, aes256, name, true, None, false),
+            (X25519MLKEM768, aes256, "wrong-name.test", true, None, false),
+            (X25519MLKEM768, aes256, name, false, None, false),
+            (
+                X25519MLKEM768,
+                aes256,
+                name,
+                true,
+                Some(classical.cert.der()),
+                false,
+            ),
         ] {
             let mut provider = rustls::crypto::aws_lc_rs::default_provider();
             provider.kx_groups = vec![group];
             provider.cipher_suites = vec![cipher];
+            let chain = std::iter::once(cert.der().clone())
+                .chain(extra.cloned())
+                .collect();
             let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(
-                    vec![cert.der().clone()],
+                    chain,
                     rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der().unwrap())
                         .into(),
                 )

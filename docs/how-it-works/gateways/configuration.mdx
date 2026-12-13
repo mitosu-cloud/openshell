@@ -329,7 +329,7 @@ The client-certificate handshake policy has no `require_client_auth` TOML field.
 
 Set `require_post_quantum = true` in `[openshell.gateway.tls]`, or pass `--tls-post-quantum`, to require TLS 1.3, X25519MLKEM768, AES-256-GCM and ML-DSA-87 gateway identities. Replica forwarding always uses this profile for HTTPS. A development listener without TLS configuration can forward locally over numeric loopback HTTP. Configure its trust with `OPENSHELL_PEER_TLS_CA_FILE` and set `OPENSHELL_PEER_TLS_SERVER_NAME` when dialing a pod IP with a service DNS certificate. Supply the peer certificate and key together when the receiving gateway requires mutual TLS.
 
-The managed profile uses a full TLS handshake for each new connection.
+The managed profile uses a full TLS handshake for each new connection. Every certificate presented by either peer must use an ML-DSA-87 key and signature.
 
 The Helm chart enables this profile by default, including for a single replica.
 Use the built-in issuer or provision ML-DSA-87 certificates and an issuing CA.

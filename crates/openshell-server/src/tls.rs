@@ -427,6 +427,12 @@ fn build_server_config(files: &TlsConfig) -> Result<Arc<ServerConfig>> {
         .build()
         .map_err(|e| Error::tls(format!("failed to build client verifier: {e}")))?;
 
+        let verifier = if files.require_post_quantum {
+            openshell_crypto::tls::with_gateway_client_chain(verifier)
+        } else {
+            verifier
+        };
+
         builder.with_client_cert_verifier(verifier)
     } else {
         builder.with_no_client_auth()
@@ -544,6 +550,95 @@ mod tests {
         tls.get_ref().1.peer_certificates().expect("no peer certs")[0]
             .as_ref()
             .to_vec()
+    }
+
+    #[tokio::test]
+    async fn managed_gateway_checks_every_presented_client_certificate() {
+        use rustls::pki_types::ServerName;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = openshell_bootstrap::pki::generate_pki(&[]).unwrap();
+        let mut files = TlsConfig {
+            cert_path: directory.path().join("cert"),
+            key_path: directory.path().join("key"),
+            client_ca_path: Some(directory.path().join("ca")),
+            require_client_auth: true,
+            require_post_quantum: true,
+            external_cert_path: None,
+            external_key_path: None,
+            external_server_names: Vec::new(),
+        };
+        std::fs::write(&files.cert_path, &bundle.server_cert_pem).unwrap();
+        std::fs::write(&files.key_path, &bundle.server_key_pem).unwrap();
+        let ca_path = files.client_ca_path.as_ref().unwrap();
+        std::fs::write(ca_path, &bundle.ca_cert_pem).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(load_certs(ca_path).unwrap().remove(0)).unwrap();
+        let pair_path = directory.path().join("client-cert");
+        let key_path = directory.path().join("client-key");
+        std::fs::write(&pair_path, &bundle.client_cert_pem).unwrap();
+        std::fs::write(&key_path, &bundle.client_key_pem).unwrap();
+        let leaf = load_certs(&pair_path).unwrap().remove(0);
+        let key = load_key(&key_path).unwrap();
+        let classical =
+            openshell_crypto::pki::generate_simple_self_signed(vec!["extra.test".into()]).unwrap();
+
+        for required in [true, false] {
+            files.require_client_auth = required;
+            let acceptor = tokio_rustls::TlsAcceptor::from(build_server_config(&files).unwrap());
+            for (chain, authenticated) in [
+                (Some(vec![leaf.clone()]), true),
+                (
+                    Some(vec![leaf.clone(), classical.cert.der().clone()]),
+                    false,
+                ),
+                (None, !required),
+            ] {
+                let builder = rustls::ClientConfig::builder_with_provider(
+                    openshell_crypto::tls::gateway_provider().unwrap(),
+                )
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots.clone());
+                let mixed = chain.as_ref().is_some_and(|chain| chain.len() > 1);
+                let config = match chain {
+                    Some(chain) => builder
+                        .with_client_auth_cert(chain, key.clone_key())
+                        .unwrap(),
+                    None => builder.with_no_client_auth(),
+                };
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+                let (incoming, outgoing) = tokio::io::duplex(65536);
+                let (server, client) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        acceptor.accept(incoming),
+                        connector.connect(ServerName::try_from("localhost").unwrap(), outgoing),
+                    )
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    server.is_ok(),
+                    authenticated,
+                    "required={required}, mixed={mixed}"
+                );
+                if authenticated {
+                    assert!(client.is_ok());
+                }
+                if mixed {
+                    let Err(error) = server else {
+                        panic!("managed gateway accepted a mixed client chain")
+                    };
+                    assert!(matches!(
+                        error.get_ref().and_then(|inner| inner.downcast_ref()),
+                        Some(rustls::Error::InvalidCertificate(
+                            rustls::CertificateError::ApplicationVerificationFailure
+                        ))
+                    ));
+                }
+            }
+        }
     }
 
     #[test]
