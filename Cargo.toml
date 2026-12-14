@@ -115,7 +115,7 @@ jsonwebtoken = { version = "10", default-features = false, features = ["use_pem"
 zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.3"
 aws-lc-rs = "1.16"
-spiffe = { version = "0.15", default-features = false, features = ["workload-api-jwt", "jwt-verify-rust-crypto", "tracing"] }
+spiffe = { version = "0.15", default-features = false, features = ["workload-api-jwt", "jwt-verify-aws-lc-rs", "tracing"] }
 
 # Filesystem embedding
 include_dir = "0.7"
