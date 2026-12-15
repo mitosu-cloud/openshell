@@ -661,7 +661,8 @@ enum Commands {
     /// Two mutually exclusive modes:
     ///
     /// **Token mode** (used internally by `sandbox connect`):
-    ///   `openshell ssh-proxy --gateway <url> --sandbox <name> --token <token>`
+    ///   `openshell ssh-proxy --gateway <url> --sandbox <name>`
+    ///   The local caller supplies `OPENSHELL_SSH_PROXY_TOKEN` to the child.
     ///
     /// **Name mode** (for use in `~/.ssh/config`):
     ///   `openshell ssh-proxy --gateway <name> --name <sandbox-name>`
@@ -677,7 +678,7 @@ enum Commands {
         sandbox: Option<String>,
 
         /// SSH session token. Required in token mode.
-        #[arg(long)]
+        #[arg(long, env = openshell_core::forward::SSH_PROXY_TOKEN_ENV, hide_env_values = true)]
         token: Option<String>,
 
         /// Gateway endpoint URL. Used in name mode. Deprecated: prefer --gateway.
@@ -3662,7 +3663,8 @@ async fn run_async() -> Result<()> {
                         }
                         SandboxCommands::SshConfig { name } => {
                             let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
-                            run::print_ssh_config(&ctx.name, &name, &cli.workspace);
+                            run::print_ssh_config(endpoint, &ctx.name, &name, &cli.workspace, &tls)
+                                .await?;
                         }
                         SandboxCommands::Provider(command) => match command {
                             SandboxProviderCommands::List {
@@ -4152,7 +4154,7 @@ async fn run_async() -> Result<()> {
                 }
                 _ => {
                     return Err(miette::miette!(
-                        "provide either --gateway/--sandbox/--token or --gateway-name/--name (or --server/--name)"
+                        "provide --gateway and --sandbox with the local proxy credential, or use --gateway-name and --name"
                     ));
                 }
             }
@@ -5053,20 +5055,24 @@ mod tests {
     fn ssh_proxy_token_mode_flags_match_tui_proxy_command() {
         // This is the exact flag pattern constructed by the TUI in lib.rs
         // (handle_shell_connect, handle_exec, handle_port_forward).
-        let cli = Cli::try_parse_from([
-            "openshell",
-            "ssh-proxy",
-            "--gateway",
-            "https://gw.example.com:8080/proxy/connect",
-            "--sandbox",
-            "my-box",
-            "--workspace",
-            "team-a",
-            "--token",
-            "tok-abc",
-            "--gateway-name",
-            "my-gateway",
-        ])
+        let cli = temp_env::with_var(
+            openshell_core::forward::SSH_PROXY_TOKEN_ENV,
+            Some("tok-abc"),
+            || {
+                Cli::try_parse_from([
+                    "openshell",
+                    "ssh-proxy",
+                    "--gateway",
+                    "https://gw.example.com:8080/proxy/connect",
+                    "--sandbox",
+                    "my-box",
+                    "--workspace",
+                    "team-a",
+                    "--gateway-name",
+                    "my-gateway",
+                ])
+            },
+        )
         .expect("TUI proxy command flags must be accepted by the CLI");
         assert_eq!(cli.workspace, "team-a");
 

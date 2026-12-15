@@ -57,6 +57,11 @@ Override with env vars before running `helm:k3s:create`:
   `mcr.microsoft.com/dotnet/aspire-dashboard:latest`)
 - `HELM_K3S_COLLECTOR_HEALTH_TIMEOUT` (default: `120` seconds)
 
+The default chart requires the post-quantum TLS profile. The Skaffold plaintext
+overlay and bundled cert-manager compatibility overlay opt out explicitly for
+single-replica testing. Keep the default profile for shared supervisor and
+multi-replica tests unless a scenario explicitly tests compatibility.
+
 ### Shared supervisor plumbing
 
 Set `gatewayConfig.openshell.drivers.kubernetes.supervisor_topology`

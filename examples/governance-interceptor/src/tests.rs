@@ -91,10 +91,59 @@ fn policy_state(service: &GovernanceInterceptorService) -> PolicyState {
     service.current_policy_state()
 }
 
-fn jwt_header(service: &GovernanceInterceptorService) -> Header {
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.kid = Some(service.policy_signer.kid().to_string());
-    header
+#[tokio::test]
+async fn signed_approvals_survive_a_grpc_round_trip() {
+    use openshell_core::proto::gateway_interceptor::v1::gateway_interceptor_client::GatewayInterceptorClient;
+    use tokio_stream::wrappers::TcpListenerStream;
+    let governance = service();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(GatewayInterceptorServer::new(governance.clone()))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = stopped.await;
+            }),
+    );
+    let mut client = GatewayInterceptorClient::connect(endpoint).await.unwrap();
+    let snapshot = client
+        .snapshot_provider_profiles(ProviderProfileSnapshotRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(snapshot.profiles.len(), 2);
+    for profile in &snapshot.profiles {
+        assert_signed_profile(&governance, profile);
+    }
+    let result = client
+        .evaluate(evaluation(
+            "CreateSandbox",
+            GatewayInterceptorPhase::ModifyOperation,
+            json!({"spec": {"providers": managed_profile_ids(&governance)}}),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let policy = governance.current_policy_state().policy;
+    let approval = signature_patch_token(&result);
+    let profile = snapshot.profiles[0].annotations[PROFILE_SIGNATURE_ANNOTATION].clone();
+    for (token, allowed) in [(approval, true), (profile, false)] {
+        let request = governed_create_operation(&governance, policy.clone(), token);
+        let result = client
+            .evaluate(evaluation(
+                "CreateSandbox",
+                GatewayInterceptorPhase::Validate,
+                request,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(result.allowed, allowed);
+    }
+    drop(client);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }
 
 #[test]
@@ -497,6 +546,58 @@ fn create_sandbox_validate_denies_signed_policy_mismatch() {
 }
 
 #[test]
+fn policy_approvals_require_the_signer_purpose_and_claims() {
+    let service = service();
+    let signer = &service.policy_signer;
+    let hash = service.current_policy_state().policy_hash;
+    let claims = PolicySignatureClaims {
+        sub: POLICY_JWT_SUBJECT.into(),
+        iss: POLICY_JWT_ISSUER.into(),
+        aud: POLICY_JWT_AUDIENCE.into(),
+        exp: 0,
+        iat: now_secs(),
+        hash_algorithm: HASH_ALGORITHM.into(),
+        policy_sha512: hash.clone(),
+    };
+    let sign = |typ: &str, kid: &str, claims: &PolicySignatureClaims| {
+        signer.encoding_key.encode(typ, kid, claims).unwrap()
+    };
+    let good = sign(POLICY_JWT_TYPE, signer.kid(), &claims);
+    assert!(good.len() <= 8192);
+    signer.verify_policy_signature(&good, &hash).unwrap();
+    let another = PolicySigner::generate().unwrap();
+    let other_key = another
+        .encoding_key
+        .encode(POLICY_JWT_TYPE, signer.kid(), &claims)
+        .unwrap();
+    for bad in [
+        other_key,
+        sign(PROFILE_JWT_TYPE, signer.kid(), &claims),
+        sign(POLICY_JWT_TYPE, "other", &claims),
+    ] {
+        assert!(signer.verify_policy_signature(&bad, &hash).is_err());
+    }
+    for invalid in [
+        PolicySignatureClaims {
+            iss: "other".into(),
+            ..claims.clone()
+        },
+        PolicySignatureClaims {
+            aud: PROFILE_JWT_AUDIENCE.into(),
+            ..claims.clone()
+        },
+        PolicySignatureClaims {
+            sub: "other".into(),
+            ..claims.clone()
+        },
+        PolicySignatureClaims { exp: 1, ..claims },
+    ] {
+        let token = sign(POLICY_JWT_TYPE, signer.kid(), &invalid);
+        assert!(signer.verify_policy_signature(&token, &hash).is_err());
+    }
+}
+
+#[test]
 fn policy_signature_rejects_legacy_hash_algorithm() {
     let service = service();
     let state = policy_state(&service);
@@ -507,14 +608,13 @@ fn policy_signature_rejects_legacy_hash_algorithm() {
         iat: now_secs(),
         exp: 0,
         hash_algorithm: "openshell-governance-protobuf-sha256-v1".to_string(),
-        policy_sha256: state.policy_hash.clone(),
+        policy_sha512: state.policy_hash.clone(),
     };
-    let token = encode(
-        &jwt_header(&service),
-        &claims,
-        &service.policy_signer.encoding_key,
-    )
-    .unwrap();
+    let token = service
+        .policy_signer
+        .encoding_key
+        .encode(POLICY_JWT_TYPE, service.policy_signer.kid(), &claims)
+        .unwrap();
 
     let error = service
         .policy_signer
@@ -533,7 +633,7 @@ fn profile_signature_rejects_missing_hash_algorithm() {
         iat: i64,
         exp: i64,
         profile_id: String,
-        profile_sha256: String,
+        profile_sha512: String,
     }
 
     let service = service();
@@ -546,20 +646,19 @@ fn profile_signature_rejects_missing_hash_algorithm() {
         iat: 0,
         exp: 0,
         profile_id: profile.id.clone(),
-        profile_sha256: profile_hash.clone(),
+        profile_sha512: profile_hash.clone(),
     };
-    let token = encode(
-        &jwt_header(&service),
-        &claims,
-        &service.policy_signer.encoding_key,
-    )
-    .unwrap();
+    let token = service
+        .policy_signer
+        .encoding_key
+        .encode(PROFILE_JWT_TYPE, service.policy_signer.kid(), &claims)
+        .unwrap();
 
     let error = service
         .policy_signer
         .verify_profile_signature(&token, &profile.id, profile_hash)
         .unwrap_err();
-    assert!(error.contains("missing field `hash_algorithm`"));
+    assert!(error.contains("failed to verify profile JWT"));
 }
 
 #[test]

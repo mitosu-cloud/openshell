@@ -3,6 +3,7 @@
 
 mod policy_hash;
 mod proto_json;
+mod reload_gateway;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -10,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode_header};
 use openshell_core::proto::gateway_interceptor::v1::{
     DescribeRequest, GatewayInterceptorPhase, InterceptorBinding, InterceptorEvaluation,
     InterceptorManifest, InterceptorResult, InterceptorSelector, JsonPatch,
@@ -22,21 +22,22 @@ use openshell_core::proto::{
     ListSandboxesRequest, ProviderProfile, Sandbox, SandboxPhase, SandboxPolicy,
     UpdateConfigRequest, open_shell_client::OpenShellClient,
 };
-use openshell_crypto::jwt::{decode, encode};
+use openshell_crypto::jwt::managed::{PublicKey, SigningKey};
 use openshell_policy::parse_sandbox_policy;
 use openshell_providers::{ProviderTypeProfile, normalize_profile_id};
 use policy_hash::{
     HASH_ALGORITHM, canonical_policy_hash, canonical_profile_hash,
-    canonical_profile_snapshot_revision, is_v2_digest,
+    canonical_profile_snapshot_revision, is_v3_digest,
 };
 use prost::Message as _;
 use prost_types::ListValue;
 use prost_types::{Struct, Value as ProtoValue, value::Kind};
 use proto_json::{decode_message_to_json, encode_json_to_message};
+use reload_gateway::ReloadGateway;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 use tonic::Code;
-use tonic::transport::{Channel, Server};
+use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
 const POLICY_SIGNATURE_ANNOTATION: &str = "openshell.nvidia.com/policy-signature";
@@ -49,6 +50,8 @@ const PROFILE_HASH_ANNOTATION: &str = "openshell.nvidia.com/profile-hash";
 const PROFILE_SIGNATURE_KID_ANNOTATION: &str = "openshell.nvidia.com/profile-signature-kid";
 const POLICY_JWT_ISSUER: &str = "openshell-governance-interceptor";
 const POLICY_JWT_AUDIENCE: &str = "openshell-governance-policy";
+const POLICY_JWT_TYPE: &str = "openshell-governance-policy+jwt";
+const PROFILE_JWT_TYPE: &str = "openshell-governance-profile+jwt";
 const POLICY_JWT_SUBJECT: &str = "policy.yaml";
 const PROFILE_JWT_AUDIENCE: &str = "openshell-governance-profile";
 const PROFILE_JWT_SUBJECT_PREFIX: &str = "provider-profile:";
@@ -60,8 +63,8 @@ const DEFAULT_POLICY_WATCH_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone)]
 struct PolicySigner {
-    encoding_key: EncodingKey,
-    decoding_key: DecodingKey,
+    encoding_key: SigningKey,
+    decoding_key: PublicKey,
     kid: String,
 }
 
@@ -73,7 +76,7 @@ impl std::fmt::Debug for PolicySigner {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PolicySignatureClaims {
     sub: String,
     iss: String,
@@ -81,7 +84,7 @@ struct PolicySignatureClaims {
     iat: i64,
     exp: i64,
     hash_algorithm: String,
-    policy_sha256: String,
+    policy_sha512: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,20 +96,22 @@ struct ProfileSignatureClaims {
     exp: i64,
     hash_algorithm: String,
     profile_id: String,
-    profile_sha256: String,
+    profile_sha512: String,
 }
 
 impl PolicySigner {
     fn generate() -> Result<Self, String> {
-        let keypair = openshell_crypto::pki::generate_jwt_keypair()
+        let keypair = openshell_crypto::pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87)
             .map_err(|err| format!("failed to generate policy signing key: {err}"))?;
-        let signing_key_pem = keypair
-            .serialize_pem()
-            .map_err(|error| format!("export signing key: {error}"))?;
+        let signing_key_pem = zeroize::Zeroizing::new(
+            keypair
+                .serialize_pem()
+                .map_err(|error| format!("export signing key: {error}"))?,
+        );
         let public_key_pem = keypair.public_key_pem();
-        let encoding_key = EncodingKey::from_ed_pem(signing_key_pem.as_bytes())
+        let encoding_key = SigningKey::from_pem(signing_key_pem.as_bytes())
             .map_err(|err| format!("failed to parse policy signing key: {err}"))?;
-        let decoding_key = DecodingKey::from_ed_pem(public_key_pem.as_bytes())
+        let decoding_key = PublicKey::from_pem(public_key_pem.as_bytes())
             .map_err(|err| format!("failed to parse policy verification key: {err}"))?;
         let kid = kid_from_public_key_der(&keypair.public_key_der())?;
         Ok(Self {
@@ -128,11 +133,10 @@ impl PolicySigner {
             iat: now_secs(),
             exp: 0,
             hash_algorithm: HASH_ALGORITHM.to_string(),
-            policy_sha256: policy_hash.to_string(),
+            policy_sha512: policy_hash.to_string(),
         };
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(self.kid.clone());
-        encode(&header, &claims, &self.encoding_key)
+        self.encoding_key
+            .encode(POLICY_JWT_TYPE, &self.kid, &claims)
             .map_err(|err| format!("failed to sign policy JWT: {err}"))
     }
 
@@ -145,43 +149,31 @@ impl PolicySigner {
             exp: 0,
             hash_algorithm: HASH_ALGORITHM.to_string(),
             profile_id: profile_id.to_string(),
-            profile_sha256: profile_hash.to_string(),
+            profile_sha512: profile_hash.to_string(),
         };
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(self.kid.clone());
-        encode(&header, &claims, &self.encoding_key)
+        self.encoding_key
+            .encode(PROFILE_JWT_TYPE, &self.kid, &claims)
             .map_err(|err| format!("failed to sign provider profile JWT: {err}"))
     }
 
     fn verify_policy_signature(&self, token: &str, policy_hash: &str) -> Result<(), String> {
-        let header = decode_header(token)
-            .map_err(|err| format!("failed to decode policy JWT header: {err}"))?;
-        if header.kid.as_deref() != Some(self.kid.as_str()) {
-            return Err("unexpected policy signing key id".to_string());
-        }
-        if header.alg != Algorithm::EdDSA {
-            return Err("unexpected policy signing algorithm".to_string());
-        }
-
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.algorithms = vec![Algorithm::EdDSA];
-        validation.set_issuer(&[POLICY_JWT_ISSUER]);
-        validation.set_audience(&[POLICY_JWT_AUDIENCE]);
-        validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
-        validation.validate_exp = false;
-
-        let data = decode::<PolicySignatureClaims>(token, &self.decoding_key, &validation)
+        let claims: PolicySignatureClaims = self
+            .decoding_key
+            .verify(token, POLICY_JWT_TYPE, &self.kid)
             .map_err(|err| format!("failed to verify policy JWT: {err}"))?;
-        if data.claims.sub != POLICY_JWT_SUBJECT {
+        if claims.iss != POLICY_JWT_ISSUER || claims.aud != POLICY_JWT_AUDIENCE || claims.exp != 0 {
+            return Err("unexpected policy JWT claims".into());
+        }
+        if claims.sub != POLICY_JWT_SUBJECT {
             return Err("unexpected policy JWT subject".to_string());
         }
-        if data.claims.hash_algorithm != HASH_ALGORITHM {
+        if claims.hash_algorithm != HASH_ALGORITHM {
             return Err("unexpected policy hash algorithm".to_string());
         }
-        if !is_v2_digest(&data.claims.policy_sha256) {
+        if !is_v3_digest(&claims.policy_sha512) {
             return Err("unexpected policy hash format".to_string());
         }
-        if data.claims.policy_sha256 != policy_hash {
+        if claims.policy_sha512 != policy_hash {
             return Err("signed policy hash does not match sandbox policy".to_string());
         }
         Ok(())
@@ -194,37 +186,27 @@ impl PolicySigner {
         profile_id: &str,
         profile_hash: &str,
     ) -> Result<(), String> {
-        let header = decode_header(token)
-            .map_err(|err| format!("failed to decode provider profile JWT header: {err}"))?;
-        if header.kid.as_deref() != Some(self.kid.as_str()) {
-            return Err("unexpected provider profile signing key id".to_string());
+        let claims: ProfileSignatureClaims = self
+            .decoding_key
+            .verify(token, PROFILE_JWT_TYPE, &self.kid)
+            .map_err(|err| format!("failed to verify profile JWT: {err}"))?;
+        if claims.iss != POLICY_JWT_ISSUER || claims.aud != PROFILE_JWT_AUDIENCE || claims.exp != 0
+        {
+            return Err("unexpected profile JWT claims".into());
         }
-        if header.alg != Algorithm::EdDSA {
-            return Err("unexpected provider profile signing algorithm".to_string());
-        }
-
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.algorithms = vec![Algorithm::EdDSA];
-        validation.set_issuer(&[POLICY_JWT_ISSUER]);
-        validation.set_audience(&[PROFILE_JWT_AUDIENCE]);
-        validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
-        validation.validate_exp = false;
-
-        let data = decode::<ProfileSignatureClaims>(token, &self.decoding_key, &validation)
-            .map_err(|err| format!("failed to verify provider profile JWT: {err}"))?;
-        if data.claims.sub != format!("{PROFILE_JWT_SUBJECT_PREFIX}{profile_id}") {
+        if claims.sub != format!("{PROFILE_JWT_SUBJECT_PREFIX}{profile_id}") {
             return Err("unexpected provider profile JWT subject".to_string());
         }
-        if data.claims.profile_id != profile_id {
+        if claims.profile_id != profile_id {
             return Err("unexpected provider profile id".to_string());
         }
-        if data.claims.hash_algorithm != HASH_ALGORITHM {
+        if claims.hash_algorithm != HASH_ALGORITHM {
             return Err("unexpected provider profile hash algorithm".to_string());
         }
-        if !is_v2_digest(&data.claims.profile_sha256) {
+        if !is_v3_digest(&claims.profile_sha512) {
             return Err("unexpected provider profile hash format".to_string());
         }
-        if data.claims.profile_sha256 != profile_hash {
+        if claims.profile_sha512 != profile_hash {
             return Err("signed provider profile hash does not match profile".to_string());
         }
         Ok(())
@@ -1161,7 +1143,7 @@ fn proto_value_to_json(value: &ProtoValue) -> Value {
 fn spawn_policy_watch_worker(
     service: GovernanceInterceptorService,
     policy_path: PathBuf,
-    gateway_endpoint: Option<String>,
+    gateway: Option<ReloadGateway>,
     interval: Duration,
 ) {
     tokio::spawn(async move {
@@ -1204,9 +1186,9 @@ fn spawn_policy_watch_worker(
             };
 
             println!("reloaded governance policy {}", policy_state.policy_hash);
-            if let Some(endpoint) = gateway_endpoint.as_deref() {
+            if let Some(gateway) = &gateway {
                 if let Err(err) =
-                    propagate_policy_to_running_sandboxes(endpoint, &policy_state).await
+                    propagate_policy_to_running_sandboxes(gateway, &policy_state).await
                 {
                     eprintln!("failed to propagate governance policy reload: {err}");
                 }
@@ -1228,15 +1210,10 @@ async fn policy_file_fingerprint(path: &Path) -> Result<(SystemTime, u64), Strin
 }
 
 async fn propagate_policy_to_running_sandboxes(
-    gateway_endpoint: &str,
+    gateway: &ReloadGateway,
     policy_state: &PolicyState,
 ) -> Result<(), String> {
-    let channel = Channel::from_shared(gateway_endpoint.to_string())
-        .map_err(|err| format!("invalid gateway endpoint {gateway_endpoint}: {err}"))?
-        .connect()
-        .await
-        .map_err(|err| format!("connect to gateway {gateway_endpoint} failed: {err}"))?;
-    let mut client = OpenShellClient::new(channel);
+    let mut client = OpenShellClient::new(gateway.connect().await?);
     let mut page_token = String::new();
     let correlation_id = format!("{}:{}", RELOAD_CORRELATION_PREFIX, now_secs());
     loop {
@@ -1345,17 +1322,20 @@ fn policy_update_annotations(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut listen: SocketAddr = "127.0.0.1:18081".parse()?;
+    let mut listen = "127.0.0.1:18081".to_string();
     let mut policy_path: Option<PathBuf> = None;
     let mut profiles_path: Option<PathBuf> = None;
     let mut gateway_endpoint: Option<String> = None;
+    let mut gateway_ca_path = None;
+    let mut gateway_client_cert_path = None;
+    let mut gateway_client_key_path = None;
     let mut policy_watch_interval = Duration::from_millis(DEFAULT_POLICY_WATCH_INTERVAL_MS);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--listen" => {
                 let value = args.next().ok_or("--listen requires an address")?;
-                listen = value.parse()?;
+                listen = value;
             }
             "--policy" => {
                 let value = args.next().ok_or("--policy requires a path")?;
@@ -1369,6 +1349,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let value = args.next().ok_or("--gateway-endpoint requires a URL")?;
                 gateway_endpoint = Some(value);
             }
+            "--gateway-ca" => {
+                gateway_ca_path = Some(PathBuf::from(
+                    args.next().ok_or("--gateway-ca requires a path")?,
+                ));
+            }
+            "--gateway-client-cert" => {
+                gateway_client_cert_path = Some(PathBuf::from(
+                    args.next().ok_or("--gateway-client-cert requires a path")?,
+                ));
+            }
+            "--gateway-client-key" => {
+                gateway_client_key_path = Some(PathBuf::from(
+                    args.next().ok_or("--gateway-client-key requires a path")?,
+                ));
+            }
             "--policy-watch-interval-ms" => {
                 let value = args
                     .next()
@@ -1381,7 +1376,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: governance-interceptor [--listen ADDR] [--policy FILE] [--profiles FILE_OR_DIR] [--gateway-endpoint URL] [--policy-watch-interval-ms MS]"
+                    "usage: governance-interceptor [--listen ADDR_OR_UNIX_URL] [--policy FILE] [--profiles FILE_OR_DIR] [--gateway-endpoint URL [--gateway-ca FILE --gateway-client-cert FILE --gateway-client-key FILE]] [--policy-watch-interval-ms MS]"
                 );
                 return Ok(());
             }
@@ -1389,14 +1384,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let gateway = ReloadGateway::from_options(
+        gateway_endpoint,
+        gateway_ca_path,
+        gateway_client_cert_path,
+        gateway_client_key_path,
+    )?;
     let policy_path = policy_path.unwrap_or_else(default_policy_path);
     let policy_yaml = tokio::fs::read_to_string(&policy_path).await?;
     let profiles_path = profiles_path.unwrap_or_else(default_profiles_path);
     let service =
         GovernanceInterceptorService::from_policy_and_profiles_path(&policy_yaml, profiles_path)?;
 
-    if let Some(endpoint) = &gateway_endpoint {
-        println!("policy reload propagation enabled through gateway endpoint {endpoint}");
+    if gateway.is_some() {
+        println!("policy reload propagation to existing sandboxes enabled");
     } else {
         println!("policy reload propagation disabled; --gateway-endpoint was not provided");
     }
@@ -1407,17 +1408,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         service.current_policy_state().policy_hash,
         policy_path.display()
     );
-    spawn_policy_watch_worker(
-        service.clone(),
-        policy_path,
-        gateway_endpoint,
-        policy_watch_interval,
-    );
+    spawn_policy_watch_worker(service.clone(), policy_path, gateway, policy_watch_interval);
 
+    #[cfg(unix)]
+    if let Some(path) = listen.strip_prefix("unix://") {
+        return serve_private_socket(Path::new(path), service).await;
+    }
+    let listen: SocketAddr = listen.parse()?;
     println!("governance interceptor listening on {listen}");
     Server::builder()
         .add_service(GatewayInterceptorServer::new(service))
         .serve(listen)
+        .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn serve_private_socket(
+    path: &Path,
+    service: GovernanceInterceptorService,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use openshell_core::external_driver_socket::{
+        SameUidUnixIncoming, SocketCleanup, bind_private,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = path
+        .parent()
+        .filter(|_| path.is_absolute())
+        .ok_or("the governance socket needs an absolute path")?;
+    let directory = tokio::fs::symlink_metadata(parent).await?;
+    if !directory.is_dir() || directory.permissions().mode() & 0o077 != 0 {
+        return Err("the governance socket directory must be private".into());
+    }
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => return Err("the governance socket path is already occupied".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let listener = bind_private(path)?;
+    let _cleanup = SocketCleanup::new(path.to_path_buf());
+    println!("governance interceptor listening on {}", path.display());
+    Server::builder()
+        .add_service(GatewayInterceptorServer::new(service))
+        .serve_with_incoming_shutdown(SameUidUnixIncoming::new(listener), async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
         .await?;
     Ok(())
 }

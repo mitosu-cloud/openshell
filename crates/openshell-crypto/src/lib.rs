@@ -60,14 +60,14 @@ pub struct Capabilities {
     pub key_algorithms: &'static [&'static str],
 }
 
-/// Object-safe incremental SHA-256 computation.
+/// Object-safe incremental digest with a fixed output size.
 ///
 /// After an update fails, callers must discard the computation without finalizing it.
-pub trait Digest: Send {
+pub trait Digest<const N: usize = 32>: Send {
     /// Append bytes without allocating a concatenated message.
     fn update(&mut self, bytes: &[u8]) -> Result<(), CryptoError>;
     /// Consume the state and return the digest.
-    fn finish(self: Box<Self>) -> Result<[u8; 32], CryptoError>;
+    fn finish(self: Box<Self>) -> Result<[u8; N], CryptoError>;
 }
 
 /// Primitive contract. No concrete crypto-library types cross this boundary.
@@ -82,6 +82,10 @@ pub trait CryptoBackend: Send + Sync {
     fn fill_random(&self, output: &mut [u8]) -> Result<(), CryptoError>;
     /// Create an incremental SHA-256 computation.
     fn sha256_digest(&self) -> Result<Box<dyn Digest>, CryptoError>;
+    /// Create an incremental SHA-512 computation when supported.
+    fn sha512_digest(&self) -> Result<Box<dyn Digest<64>>, CryptoError> {
+        Err(CryptoError::UnsupportedPosture)
+    }
     /// Encrypt with a fresh random 96-bit nonce, appending the 128-bit GCM tag.
     fn seal(
         &self,
@@ -115,6 +119,22 @@ pub trait ProtocolBackend: CryptoBackend {
     fn import_keypair_pem(&self, pem: &str) -> Result<pki::KeyPair, rcgen::Error>;
     /// Import a persisted PKCS#8 DER private key using this backend.
     fn import_keypair_der(&self, der: &[u8]) -> Result<pki::KeyPair, rcgen::Error>;
+    /// Load the deterministic ML-DSA-87 signer used for replayable gateway credentials.
+    fn gateway_token_signer(
+        &self,
+        _pkcs8: &[u8],
+    ) -> Result<Arc<dyn jwt::managed::TokenSigner>, CryptoError> {
+        Err(CryptoError::UnsupportedPosture)
+    }
+    /// Verify the pure ML-DSA-87 signature over a JWS signing input.
+    fn verify_gateway_token(
+        &self,
+        _public: &[u8],
+        _input: &[u8],
+        _signature: &[u8],
+    ) -> Result<(), CryptoError> {
+        Err(CryptoError::UnsupportedPosture)
+    }
     /// JWT signing, verification, and JWK operations; claims validation stays in jsonwebtoken.
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider;
 }
@@ -224,6 +244,11 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N], CryptoError> {
 /// Create an incremental SHA-256 computation.
 pub fn sha256_digest() -> Result<Box<dyn Digest>, CryptoError> {
     default_context().backend().sha256_digest()
+}
+
+/// Create an incremental SHA-512 computation.
+pub fn sha512_digest() -> Result<Box<dyn Digest<64>>, CryptoError> {
+    default_context().backend().sha512_digest()
 }
 
 /// Compute SHA-256 using the selected implementation.

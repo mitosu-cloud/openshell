@@ -511,6 +511,7 @@ tests:
   - it: mounts the OIDC CA bundle when TLS is disabled
     template: templates/statefulset.yaml
     set:
+      server.tls.requirePostQuantum: false
       server.disableTls: true
       server.oidc.issuer: https://issuer.example.com
       server.oidc.caConfigMapName: openshell-oidc-ca
@@ -914,6 +915,7 @@ tests:
 
   - it: emits disable_tls=true and omits the [openshell.gateway.tls] section when disableTls is set
     set:
+      server.tls.requirePostQuantum: false
       server.disableTls: true
       certManager.enabled: false
       pkiInitJob.enabled: false
@@ -972,6 +974,7 @@ tests:
   - it: keeps external server certificate fields when clientCaSecretName is empty
     template: templates/gateway-config.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.serverIssuerRef.name: letsencrypt-prod
       certManager.serverDnsNames:
@@ -994,6 +997,7 @@ tests:
   - it: omits client_ca_path for cert-manager shared CA when clientCaSecretName is empty
     template: templates/gateway-config.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.clientCaFromServerTlsSecret: true
       server.tls.clientCaSecretName: ""
@@ -1014,6 +1018,7 @@ tests:
   - it: omits client_ca_path when cert-manager owns TLS and no client CA secret is set
     template: templates/gateway-config.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.clientCaFromServerTlsSecret: false
       pkiInitJob.enabled: true
@@ -1034,6 +1039,7 @@ tests:
 
   - it: renders server_sans from certManager.serverDnsNames
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.serverDnsNames:
         - openshell
@@ -1128,6 +1134,7 @@ tests:
     set:
       workload.kind: deployment
       server.externalDbSecret: my-pg-secret
+      server.tls.requirePostQuantum: false
       server.disableTls: true
     asserts:
       - contains:
@@ -1137,7 +1144,7 @@ tests:
             valueFrom:
               fieldRef:
                 fieldPath: status.podIP
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[0].env
           content:
             name: OPENSHELL_PEER_ENDPOINT
@@ -1421,6 +1428,7 @@ tests:
   - it: uses HTTP callback and omits client TLS secret when TLS is disabled
     template: templates/gateway-config.yaml
     set:
+      server.tls.requirePostQuantum: false
       server.disableTls: true
     asserts:
       - matchRegex:
@@ -1505,3 +1513,73 @@ tests:
       - equal:
           path: spec.template.spec.terminationGracePeriodSeconds
           value: 3
+
+  - it: requires post-quantum TLS for a default single gateway
+    template: templates/statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_TLS_POST_QUANTUM
+            value: "true"
+
+  - it: omits the post-quantum requirement for an explicit compatibility deployment
+    template: templates/statefulset.yaml
+    set:
+      server.tls.requirePostQuantum: false
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: OPENSHELL_TLS_POST_QUANTUM
+
+  - it: refuses plaintext when the post-quantum profile is selected
+    template: templates/statefulset.yaml
+    set:
+      server.disableTls: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "server.tls.requirePostQuantum requires server TLS"
+
+  - it: refuses the bundled ECDSA authority under the post-quantum profile
+    template: templates/statefulset.yaml
+    set:
+      certManager.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "the bundled cert-manager templates issue ECDSA certificates"
+
+  - it: refuses the compatibility profile for multiple replicas
+    template: templates/statefulset.yaml
+    set:
+      workload.kind: deployment
+      replicaCount: 2
+      server.externalDbSecret: replica-db
+      server.tls.requirePostQuantum: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway replica forwarding requires server.tls.requirePostQuantum=true"
+
+  - it: requires managed TLS for replica forwarding
+    template: templates/deployment.yaml
+    set:
+      workload.kind: deployment
+      replicaCount: 2
+      server.externalDbSecret: replica-db
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OPENSHELL_TLS_POST_QUANTUM
+            value: "true"
+  - it: refuses multi-replica plaintext
+    template: templates/statefulset.yaml
+    set:
+      workload.kind: deployment
+      replicaCount: 2
+      server.externalDbSecret: replica-db
+      server.disableTls: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway replica forwarding requires TLS"

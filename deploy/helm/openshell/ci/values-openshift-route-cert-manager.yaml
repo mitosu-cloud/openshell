@@ -15,6 +15,8 @@
 # ca.crt is exactly the CA that signed the client (mTLS) certificate.
 
 server:
+  tls:
+    requirePostQuantum: false
   disableTls: false
 
 certManager:

@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       release_tag:
-        description: Immutable lowercase image tag component
+        description: Lowercase release identifier for the image report
         required: true
         type: string
 
@@ -81,7 +81,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            build-essential ca-certificates cmake file musl-tools pkg-config
+            binutils build-essential ca-certificates cmake file musl-tools pkg-config
           rustup toolchain install 1.95.0 --profile minimal
           rustup target add --toolchain 1.95.0 \
             "${{ matrix.gnu_target }}" "${{ matrix.musl_target }}"
@@ -94,15 +94,23 @@ jobs:
           cache-workspace-crates: "true"
           cache-bin: "false"
 
+      - name: Verify managed gateway and sandbox TLS
+        run: bash scripts/verify-runtime-control-tls.sh
+
       - name: Build exact runtime binaries
         env:
           GNU_TARGET: ${{ matrix.gnu_target }}
           MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
+          source_revision=$(git rev-parse HEAD)
+          version=$(cargo +1.95.0 metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "openshell-core").version')
+          export OPENSHELL_GIT_VERSION="${version}+g${source_revision}"
           musl_linker_env="CARGO_TARGET_${MUSL_TARGET^^}_LINKER"
           musl_linker_env=${musl_linker_env//-/_}
           musl_cc_env="CC_${MUSL_TARGET//-/_}"
-          export "$musl_linker_env=musl-gcc"
+          # Rust supplies the musl start files and libc. Keep the native linker
+          # driver so its static PIE link does not request a runtime loader.
+          export "$musl_linker_env=cc"
           export "$musl_cc_env=musl-gcc"
           GIT_DIR=/nonexistent cargo +1.95.0 build --locked --release \
             --target "$GNU_TARGET" \
@@ -114,11 +122,19 @@ jobs:
       - name: Verify and stage runtime binaries
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
           GNU_TARGET: ${{ matrix.gnu_target }}
           MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
           supervisor="$CARGO_TARGET_DIR/$GNU_TARGET/release/openshell-supervisor"
           sandbox="$CARGO_TARGET_DIR/$MUSL_TARGET/release/openshell-sandbox"
+          sandbox_program_headers=$(readelf --program-headers --wide "$sandbox")
+          sandbox_dynamic_section=$(readelf --dynamic --wide "$sandbox")
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]' <<<"$sandbox_program_headers" \
+            || grep -Fq '(NEEDED)' <<<"$sandbox_dynamic_section"; then
+            echo "sandbox runtime depends on an ELF loader or shared library" >&2
+            exit 1
+          fi
           supervisor_version=$("$supervisor" --version)
           sandbox_version=$("$sandbox" --version)
           supervisor_description=$(file -b "$supervisor")
@@ -126,8 +142,8 @@ jobs:
           printf '%s\n' "$supervisor_version" "$sandbox_version"
           printf '%s: %s\n' "$supervisor" "$supervisor_description"
           printf '%s: %s\n' "$sandbox" "$sandbox_description"
-          [[ "$supervisor_version" == openshell-supervisor\ * ]]
-          [[ "$sandbox_version" == openshell-sandbox\ * ]]
+          [[ "$supervisor_version" == "openshell-supervisor "*"+g$SOURCE_SHA" ]]
+          [[ "$sandbox_version" == "openshell-sandbox "*"+g$SOURCE_SHA" ]]
           [[ "$supervisor_description" == *"dynamically linked"* ]]
           [[ "$sandbox_description" != *"dynamically linked"* ]]
           [[ "$sandbox_description" == *"statically linked"* \
@@ -139,6 +155,9 @@ jobs:
           sha256sum "$supervisor" "$sandbox"
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver: docker-container
+          driver-opts: image=docker.io/moby/buildkit@sha256:1f8167fcb0eca5b7126353d35299386945cbb8949cc516c592a49f80cfce4fa2 # v0.32.0
 
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -147,23 +166,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Refuse existing architecture tags
-        env:
-          ARCHITECTURE: ${{ matrix.architecture }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          for repository in "$SUPERVISOR_REPOSITORY" "$SANDBOX_REPOSITORY"; do
-            reference="$repository:$RELEASE_TAG-$ARCHITECTURE"
-            if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
-              echo "refusing to overwrite $reference" >&2
-              exit 1
-            fi
-          done
-
       - name: Build and push architecture images
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           for component in supervisor sandbox; do
@@ -171,7 +176,6 @@ jobs:
               supervisor) repository="$SUPERVISOR_REPOSITORY" ;;
               sandbox) repository="$SANDBOX_REPOSITORY" ;;
             esac
-            reference="$repository:$RELEASE_TAG-$ARCHITECTURE"
             metadata="$RUNNER_TEMP/$component-metadata.json"
             docker buildx build \
               --platform "linux/$ARCHITECTURE" \
@@ -179,29 +183,66 @@ jobs:
               --target "$component" \
               --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
               --label org.opencontainers.image.revision="$SOURCE_SHA" \
-              --tag "$reference" \
               --cache-from "type=gha,scope=mitosu-$component-$ARCHITECTURE" \
               --cache-to "type=gha,mode=max,scope=mitosu-$component-$ARCHITECTURE" \
               --provenance=false \
               --metadata-file "$metadata" \
-              --push \
+              --output "type=image,name=$repository,push=true,push-by-digest=true,name-canonical=true" \
               .
             digest=$(jq -er '.["containerimage.digest"]' "$metadata")
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
             docker buildx imagetools inspect "$repository@$digest" >/dev/null
           done
 
-      - name: Run architecture image smoke checks
+      - name: Smoke-test exact architecture digests
+        shell: bash
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
-          docker run --rm --platform "linux/$ARCHITECTURE" \
-            "$SUPERVISOR_REPOSITORY:$RELEASE_TAG-$ARCHITECTURE" --version \
-            | grep -q '^openshell-supervisor '
-          docker run --rm --platform "linux/$ARCHITECTURE" \
-            "$SANDBOX_REPOSITORY:$RELEASE_TAG-$ARCHITECTURE" --version \
-            | grep -q '^openshell-sandbox '
+          images='{}'
+          for component in supervisor sandbox; do
+            case "$component" in
+              supervisor) repository="$SUPERVISOR_REPOSITORY" ;;
+              sandbox) repository="$SANDBOX_REPOSITORY" ;;
+            esac
+            digest=$(jq -er '.["containerimage.digest"]' "$RUNNER_TEMP/$component-metadata.json")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            reference="$repository@$digest"
+            executable="/openshell-$component"
+            docker pull --platform "linux/$ARCHITECTURE" "$reference"
+            docker image inspect "$reference" | jq -e --arg arch "$ARCHITECTURE" \
+              --arg source "$SOURCE_SHA" --arg executable "$executable" '
+                length == 1 and (.[0] | .Os == "linux" and .Architecture == $arch
+                  and .Config.Labels["org.opencontainers.image.revision"] == $source
+                  and .Config.Entrypoint == [$executable] and (.Config.Cmd // []) == []
+                  and .Config.User == "65532:65532")
+              ' >/dev/null
+            (
+              container=$(docker create --pull=never --platform "linux/$ARCHITECTURE" "$reference")
+              trap 'docker rm "$container" >/dev/null' EXIT
+              tested="deploy/docker/.build/prebuilt-binaries/$ARCHITECTURE$executable"
+              docker cp "$container:$executable" - | tar -xO | cmp - "$tested"
+            )
+            version=$(docker run --rm --pull=never --network=none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges --platform "linux/$ARCHITECTURE" "$reference" --version)
+            [[ "$version" == "openshell-$component "*"+g$SOURCE_SHA" ]]
+            images=$(jq -c --arg component "$component" --arg digest "$digest" \
+              '. + {($component): $digest}' <<<"$images")
+          done
+          jq -S -n --arg source_revision "$SOURCE_SHA" --arg release_tag "$RELEASE_TAG" \
+            --arg architecture "$ARCHITECTURE" --argjson images "$images" \
+            '{schema_version: 1, $source_revision, $release_tag, $architecture, $images}' \
+            > "$RUNNER_TEMP/$ARCHITECTURE.json"
+
+      - name: Upload smoke-tested digests
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: openshell-runtime-tested-${{ matrix.architecture }}
+          path: ${{ runner.temp }}/${{ matrix.architecture }}.json
+          if-no-files-found: error
+          retention-days: 30
 
   publish-index:
     name: Publish immutable multi-architecture indexes
@@ -226,6 +267,13 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver: docker-container
+          driver-opts: image=docker.io/moby/buildkit@sha256:1f8167fcb0eca5b7126353d35299386945cbb8949cc516c592a49f80cfce4fa2 # v0.32.0
+
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: '1.4.0'
 
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -234,37 +282,76 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Download smoke-tested digests
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: openshell-runtime-tested-*
+          path: ${{ runner.temp }}/tested
+
       - name: Publish immutable indexes and report
         id: report
+        shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
+          verify_index() {
+            jq -e --arg amd64 "$1" --arg arm64 "$2" '
+              .schemaVersion == 2
+              and (.mediaType == "application/vnd.oci.image.index.v1+json"
+                or .mediaType == "application/vnd.docker.distribution.manifest.list.v2+json")
+              and ([.manifests[] | {os: .platform.os, architecture: .platform.architecture, digest}]
+                | sort_by(.architecture)) == [
+                  {os: "linux", architecture: "amd64", digest: $amd64},
+                  {os: "linux", architecture: "arm64", digest: $arm64}
+                ]
+            ' >/dev/null
+          }
+
+          for architecture in amd64 arm64; do
+            jq -e --arg source_revision "$SOURCE_SHA" --arg release_tag "$RELEASE_TAG" \
+              --arg architecture "$architecture" '
+                .schema_version == 1
+                and .source_revision == $source_revision
+                and .release_tag == $release_tag
+                and .architecture == $architecture
+                and (.images | keys == ["sandbox", "supervisor"])
+                and all(.images[]; type == "string" and test("^sha256:[a-f0-9]{64}$"))
+              ' "$RUNNER_TEMP/tested/openshell-runtime-tested-$architecture/$architecture.json" >/dev/null
+          done
+          declare -A repositories=(
+            [supervisor]="$SUPERVISOR_REPOSITORY"
+            [sandbox]="$SANDBOX_REPOSITORY"
+          )
+          index_dir=$(mktemp -d "$RUNNER_TEMP/control-indexes.XXXXXXXX")
+          trap 'rm -r -- "$index_dir"' EXIT
+          declare -A amd64_digests arm64_digests index_digests
+          for component in supervisor sandbox; do
+            repository=${repositories[$component]}
+            amd64_digest=$(jq -er --arg component "$component" '.images[$component]' \
+              "$RUNNER_TEMP/tested/openshell-runtime-tested-amd64/amd64.json")
+            arm64_digest=$(jq -er --arg component "$component" '.images[$component]' \
+              "$RUNNER_TEMP/tested/openshell-runtime-tested-arm64/arm64.json")
+            index=$(docker buildx imagetools create --dry-run "$repository@$amd64_digest" "$repository@$arm64_digest")
+            # Store the index without the newline added by Buildx's display.
+            printf '%s' "$index" > "$index_dir/$component.json"
+            verify_index "$amd64_digest" "$arm64_digest" < "$index_dir/$component.json"
+            checksum=$(sha256sum "$index_dir/$component.json")
+            index_digests[$component]="sha256:${checksum%% *}"
+            amd64_digests[$component]=$amd64_digest
+            arm64_digests[$component]=$arm64_digest
+          done
+
           report="$RUNNER_TEMP/openshell-runtime-images.json"
           images='{}'
           for component in supervisor sandbox; do
-            case "$component" in
-              supervisor) repository="$SUPERVISOR_REPOSITORY" ;;
-              sandbox) repository="$SANDBOX_REPOSITORY" ;;
-            esac
-            final_reference="$repository:$RELEASE_TAG"
-            if docker buildx imagetools inspect "$final_reference" >/dev/null 2>&1; then
-              echo "refusing to overwrite $final_reference" >&2
-              exit 1
-            fi
-            amd64_reference="$repository:$RELEASE_TAG-amd64"
-            arm64_reference="$repository:$RELEASE_TAG-arm64"
-            amd64_digest=$(docker buildx imagetools inspect \
-              --format '{{json .Manifest}}' "$amd64_reference" | jq -er '.digest')
-            arm64_digest=$(docker buildx imagetools inspect \
-              --format '{{json .Manifest}}' "$arm64_reference" | jq -er '.digest')
-            docker buildx imagetools create \
-              --tag "$final_reference" \
-              "$amd64_reference" "$arm64_reference"
-            index_digest=$(docker buildx imagetools inspect \
-              --format '{{json .Manifest}}' "$final_reference" | jq -er '.digest')
-            [[ "$index_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-            docker buildx imagetools inspect "$repository@$index_digest" >/dev/null
+            repository=${repositories[$component]}
+            amd64_digest=${amd64_digests[$component]}
+            arm64_digest=${arm64_digests[$component]}
+            index_digest=${index_digests[$component]}
+            oras manifest push "$repository@$index_digest" "$index_dir/$component.json"
+            oras manifest fetch "$repository@$index_digest" --output "$index_dir/$component.registry.json"
+            cmp "$index_dir/$component.json" "$index_dir/$component.registry.json"
             images=$(jq -c \
               --arg component "$component" \
               --arg repository "$repository" \
@@ -289,9 +376,11 @@ jobs:
               images: $images
             }' > "$report"
           chmod 0444 "$report"
-          printf 'path=%s\n' "$report" >> "$GITHUB_OUTPUT"
-          printf 'supervisor_digest=%s\n' "$(jq -er '.images.supervisor.index_digest' "$report")" >> "$GITHUB_OUTPUT"
-          printf 'sandbox_digest=%s\n' "$(jq -er '.images.sandbox.index_digest' "$report")" >> "$GITHUB_OUTPUT"
+          {
+            printf 'path=%s\n' "$report"
+            printf 'supervisor_digest=%s\n' "$(jq -er '.images.supervisor.index_digest' "$report")"
+            printf 'sandbox_digest=%s\n' "$(jq -er '.images.sandbox.index_digest' "$report")"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Attest supervisor image provenance
         id: supervisor-provenance
@@ -336,7 +425,8 @@ jobs:
           test -n "$SANDBOX_ATTESTATION_ID"
           for component in supervisor sandbox; do
             reference=$(jq -er --arg component "$component" '.images[$component].index_reference' "$REPORT_PATH")
-            gh attestation verify "oci://$reference" --owner "$GITHUB_REPOSITORY_OWNER"
+            gh attestation verify "oci://$reference" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" --signer-digest "$GITHUB_WORKFLOW_SHA"
           done
           chmod u+w "$REPORT_PATH"
           jq -S \

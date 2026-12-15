@@ -53,6 +53,7 @@ tests:
   - it: fails when passthrough Route is enabled with TLS disabled
     set:
       openshiftRoute.enabled: true
+      server.tls.requirePostQuantum: false
       server.disableTls: true
     asserts:
       - failedTemplate:
@@ -61,6 +62,7 @@ tests:
   - it: fails when external issuer is set but Route host is empty
     set:
       openshiftRoute.enabled: true
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.serverIssuerRef.name: letsencrypt-prod
       certManager.serverDnsNames:
@@ -73,6 +75,7 @@ tests:
     set:
       openshiftRoute.enabled: true
       openshiftRoute.host: gateway.example.com
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.serverIssuerRef.name: letsencrypt-prod
       certManager.serverDnsNames:
@@ -86,6 +89,7 @@ tests:
     set:
       openshiftRoute.enabled: true
       openshiftRoute.host: gateway.other.com
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.serverIssuerRef.name: letsencrypt-prod
       certManager.serverDnsNames:
@@ -98,6 +102,7 @@ tests:
     set:
       openshiftRoute.enabled: true
       openshiftRoute.host: deep.sub.example.com
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.serverIssuerRef.name: letsencrypt-prod
       certManager.serverDnsNames:

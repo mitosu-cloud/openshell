@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -13,7 +13,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use notify::event::EventKind;
 use notify::{Event, RecursiveMode, Watcher};
-use openshell_core::{Error, Result};
+use openshell_core::{Error, Result, TlsConfig};
 use openshell_ocsf::{ConfigStateChangeBuilder, EventContext, SeverityId, StateId, StatusId};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -32,13 +32,7 @@ use tracing::{debug, info, warn};
 #[derive(Clone)]
 pub struct TlsAcceptor {
     config: Arc<ArcSwap<ServerConfig>>,
-    cert_path: PathBuf,
-    key_path: PathBuf,
-    client_ca_path: Option<PathBuf>,
-    require_client_auth: bool,
-    external_cert_path: Option<PathBuf>,
-    external_key_path: Option<PathBuf>,
-    external_server_names: Vec<String>,
+    files: TlsConfig,
     reload_spawned: Arc<AtomicBool>,
 }
 
@@ -69,24 +63,24 @@ impl TlsAcceptor {
         external_key_path: Option<&Path>,
         external_server_names: Vec<String>,
     ) -> Result<Self> {
-        let config = build_server_config(
-            cert_path,
-            key_path,
-            client_ca_path,
+        Self::from_config(&TlsConfig {
+            cert_path: cert_path.to_owned(),
+            key_path: key_path.to_owned(),
+            client_ca_path: client_ca_path.map(Path::to_owned),
             require_client_auth,
-            external_cert_path,
-            external_key_path,
-            &external_server_names,
-        )?;
+            require_post_quantum: false,
+            external_cert_path: external_cert_path.map(Path::to_owned),
+            external_key_path: external_key_path.map(Path::to_owned),
+            external_server_names,
+        })
+    }
+
+    /// Load the configured gateway policy and retain it across file reloads.
+    pub fn from_config(files: &TlsConfig) -> Result<Self> {
+        let config = build_server_config(files)?;
         Ok(Self {
             config: Arc::new(ArcSwap::from(config)),
-            cert_path: cert_path.to_path_buf(),
-            key_path: key_path.to_path_buf(),
-            client_ca_path: client_ca_path.map(Path::to_path_buf),
-            require_client_auth,
-            external_cert_path: external_cert_path.map(Path::to_path_buf),
-            external_key_path: external_key_path.map(Path::to_path_buf),
-            external_server_names,
+            files: files.clone(),
             reload_spawned: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -97,15 +91,7 @@ impl TlsAcceptor {
     /// Returns `Ok(())` when the new config was built and swapped successfully.
     /// Returns `Err(...)` if cert/key loading fails — the old config is preserved.
     pub fn reload(&self) -> Result<()> {
-        let new_config = build_server_config(
-            &self.cert_path,
-            &self.key_path,
-            self.client_ca_path.as_deref(),
-            self.require_client_auth,
-            self.external_cert_path.as_deref(),
-            self.external_key_path.as_deref(),
-            &self.external_server_names,
-        )?;
+        let new_config = build_server_config(&self.files)?;
         self.config.store(new_config);
 
         let event = ConfigStateChangeBuilder::new(&tls_ocsf_ctx())
@@ -150,25 +136,33 @@ impl TlsAcceptor {
         let this = self.clone();
 
         // Collect unique parent directories to watch.
-        let cert_dir = self.cert_path.parent().unwrap_or_else(|| Path::new("."));
-        let key_dir = self.key_path.parent().unwrap_or_else(|| Path::new("."));
+        let cert_dir = self
+            .files
+            .cert_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let key_dir = self
+            .files
+            .key_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
         let mut dirs = vec![cert_dir.to_path_buf()];
         if key_dir != cert_dir {
             dirs.push(key_dir.to_path_buf());
         }
-        if let Some(ref ca) = self.client_ca_path {
+        if let Some(ref ca) = self.files.client_ca_path {
             let ca_dir = ca.parent().unwrap_or_else(|| Path::new("."));
             if !dirs.contains(&ca_dir.to_path_buf()) {
                 dirs.push(ca_dir.to_path_buf());
             }
         }
-        if let Some(ref ext_cert) = self.external_cert_path {
+        if let Some(ref ext_cert) = self.files.external_cert_path {
             let ext_dir = ext_cert.parent().unwrap_or_else(|| Path::new("."));
             if !dirs.contains(&ext_dir.to_path_buf()) {
                 dirs.push(ext_dir.to_path_buf());
             }
         }
-        if let Some(ref ext_key) = self.external_key_path {
+        if let Some(ref ext_key) = self.files.external_key_path {
             let ext_dir = ext_key.parent().unwrap_or_else(|| Path::new("."));
             if !dirs.contains(&ext_dir.to_path_buf()) {
                 dirs.push(ext_dir.to_path_buf());
@@ -362,22 +356,41 @@ fn build_cert_resolver(
 }
 
 /// Build a `ServerConfig` from certificate, key, and optional client CA files.
-fn build_server_config(
-    cert_path: &Path,
-    key_path: &Path,
-    client_ca_path: Option<&Path>,
-    require_client_auth: bool,
-    external_cert_path: Option<&Path>,
-    external_key_path: Option<&Path>,
-    external_server_names: &[String],
-) -> Result<Arc<ServerConfig>> {
+fn build_server_config(files: &TlsConfig) -> Result<Arc<ServerConfig>> {
+    let cert_path = &files.cert_path;
+    let key_path = &files.key_path;
+    let client_ca_path = files.client_ca_path.as_deref();
+    let external_cert_path = files.external_cert_path.as_deref();
+    let external_key_path = files.external_key_path.as_deref();
+    let external_server_names = &files.external_server_names;
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
-
-    // Validate the key type early — rustls defers this to handshake time,
-    // which produces a cryptic error. A bad key type surfaces clearly here.
-    openshell_crypto::tls::any_supported_signing_key(&key)
+    let signer = openshell_crypto::tls::any_supported_signing_key(&key)
         .map_err(|e| Error::tls(format!("unsupported private key type: {e}")))?;
+    let provider = if files.require_post_quantum {
+        if external_cert_path.is_some() || external_key_path.is_some() {
+            return Err(Error::tls(
+                "a managed gateway requires a dedicated TLS listener",
+            ));
+        }
+        if signer
+            .choose_scheme(&[rustls::SignatureScheme::ML_DSA_87])
+            .is_none()
+        {
+            return Err(Error::tls("gateway TLS requires an ML-DSA-87 listener key"));
+        }
+        openshell_crypto::tls::gateway_provider().map_err(|e| Error::tls(e.to_string()))?
+    } else {
+        openshell_crypto::tls::configuration_provider()
+    };
+    let versions: &[&rustls::SupportedProtocolVersion] = if files.require_post_quantum {
+        &[&rustls::version::TLS13]
+    } else {
+        rustls::DEFAULT_VERSIONS
+    };
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .map_err(|e| Error::tls(e.to_string()))?;
 
     let resolver = build_cert_resolver(
         cert_path,
@@ -387,20 +400,31 @@ fn build_server_config(
         external_server_names,
     )?;
 
-    let mut config = if let Some(ca_path) = client_ca_path {
+    let client_roots = if let Some(ca_path) = client_ca_path {
         let ca_certs = load_certs(ca_path)?;
         let mut root_store = rustls::RootCertStore::empty();
         for cert in ca_certs {
+            if files.require_post_quantum {
+                openshell_crypto::tls::check_gateway_ca(&cert)
+                    .map_err(|e| Error::tls(e.to_string()))?;
+            }
             root_store
                 .add(cert)
                 .map_err(|e| Error::tls(format!("failed to add CA certificate: {e}")))?;
         }
 
-        let verifier_builder = WebPkiClientVerifier::builder_with_provider(
-            Arc::new(root_store),
-            openshell_crypto::tls::configuration_provider(),
-        );
-        let verifier = if require_client_auth {
+        Some(Arc::new(root_store))
+    } else {
+        None
+    };
+    if files.require_post_quantum {
+        openshell_crypto::tls::check_gateway_identity(&certs, client_roots.as_deref())
+            .map_err(|e| Error::tls(e.to_string()))?;
+    }
+
+    let builder = if let Some(roots) = client_roots {
+        let verifier_builder = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider);
+        let verifier = if files.require_client_auth {
             verifier_builder
         } else {
             verifier_builder.allow_unauthenticated()
@@ -408,24 +432,27 @@ fn build_server_config(
         .build()
         .map_err(|e| Error::tls(format!("failed to build client verifier: {e}")))?;
 
-        let builder = openshell_crypto::tls::server_builder().with_client_cert_verifier(verifier);
-        if let Some(resolver) = resolver {
-            builder.with_cert_resolver(resolver)
+        let verifier = if files.require_post_quantum {
+            openshell_crypto::tls::with_gateway_client_chain(verifier, roots)
         } else {
-            builder
-                .with_single_cert(certs, key)
-                .map_err(|e| Error::tls(format!("failed to create TLS config: {e}")))?
-        }
+            verifier
+        };
+
+        builder.with_client_cert_verifier(verifier)
     } else {
-        let builder = openshell_crypto::tls::server_builder().with_no_client_auth();
-        if let Some(resolver) = resolver {
-            builder.with_cert_resolver(resolver)
-        } else {
-            builder
-                .with_single_cert(certs, key)
-                .map_err(|e| Error::tls(format!("failed to create TLS config: {e}")))?
-        }
+        builder.with_no_client_auth()
     };
+    let mut config = if let Some(resolver) = resolver {
+        builder.with_cert_resolver(resolver)
+    } else {
+        builder
+            .with_single_cert(certs, key)
+            .map_err(|e| Error::tls(format!("failed to create TLS config: {e}")))?
+    };
+
+    if files.require_post_quantum {
+        config.send_tls13_tickets = 0;
+    }
 
     config
         .alpn_protocols
@@ -530,22 +557,180 @@ mod tests {
             .to_vec()
     }
 
+    #[tokio::test]
+    async fn managed_gateway_checks_every_presented_client_certificate() {
+        use rustls::pki_types::ServerName;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = openshell_bootstrap::pki::generate_pki(&[]).unwrap();
+        let mut files = TlsConfig {
+            cert_path: directory.path().join("cert"),
+            key_path: directory.path().join("key"),
+            client_ca_path: Some(directory.path().join("ca")),
+            require_client_auth: true,
+            require_post_quantum: true,
+            external_cert_path: None,
+            external_key_path: None,
+            external_server_names: Vec::new(),
+        };
+        std::fs::write(&files.cert_path, &bundle.server_cert_pem).unwrap();
+        std::fs::write(&files.key_path, &bundle.server_key_pem).unwrap();
+        let ca_path = files.client_ca_path.as_ref().unwrap();
+        std::fs::write(ca_path, &bundle.ca_cert_pem).unwrap();
+        let authority = load_certs(ca_path).unwrap().remove(0);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(authority.clone()).unwrap();
+        let authority_signing_key = KeyPair::from_pem(&bundle.ca_key_pem).unwrap();
+        let issuer =
+            openshell_crypto::pki::issuer_from_der(&authority, authority_signing_key).unwrap();
+        let mut reused = CertificateParams::default();
+        reused.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let reused =
+            openshell_crypto::pki::signed_by_issuer(reused, issuer.key(), &issuer).unwrap();
+        let authority_key: PrivateKeyDer<'static> =
+            rustls::pki_types::PrivatePkcs8KeyDer::from(issuer.key().serialize_der().unwrap())
+                .into();
+        let pair_path = directory.path().join("client-cert");
+        let key_path = directory.path().join("client-key");
+        std::fs::write(&pair_path, &bundle.client_cert_pem).unwrap();
+        std::fs::write(&key_path, &bundle.client_key_pem).unwrap();
+        let leaf = load_certs(&pair_path).unwrap().remove(0);
+        let key = load_key(&key_path).unwrap();
+        let classical =
+            openshell_crypto::pki::generate_simple_self_signed(vec!["extra.test".into()]).unwrap();
+
+        for required in [true, false] {
+            files.require_client_auth = required;
+            let acceptor = tokio_rustls::TlsAcceptor::from(build_server_config(&files).unwrap());
+            for (name, identity, authenticated) in [
+                (
+                    "separate key",
+                    Some((vec![leaf.clone()], key.clone_key())),
+                    true,
+                ),
+                (
+                    "classical chain certificate",
+                    Some((
+                        vec![leaf.clone(), classical.cert.der().clone()],
+                        key.clone_key(),
+                    )),
+                    false,
+                ),
+                (
+                    "omitted authority key",
+                    Some((vec![reused.der().clone()], authority_key.clone_key())),
+                    false,
+                ),
+                ("no certificate", None, !required),
+            ] {
+                let builder = rustls::ClientConfig::builder_with_provider(
+                    openshell_crypto::tls::gateway_provider().unwrap(),
+                )
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots.clone());
+                let invalid_identity = identity.is_some() && !authenticated;
+                let config = match identity {
+                    Some((chain, key)) => builder.with_client_auth_cert(chain, key).unwrap(),
+                    None => builder.with_no_client_auth(),
+                };
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+                let (incoming, outgoing) = tokio::io::duplex(65536);
+                let (server, client) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        acceptor.accept(incoming),
+                        connector.connect(ServerName::try_from("localhost").unwrap(), outgoing),
+                    )
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    server.is_ok(),
+                    authenticated,
+                    "required={required}, identity={name}"
+                );
+                if authenticated {
+                    assert!(client.is_ok());
+                }
+                if invalid_identity {
+                    let Err(error) = server else {
+                        panic!("managed gateway accepted an invalid client identity")
+                    };
+                    assert!(matches!(
+                        error.get_ref().and_then(|inner| inner.downcast_ref()),
+                        Some(rustls::Error::InvalidCertificate(
+                            rustls::CertificateError::ApplicationVerificationFailure
+                        ))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn managed_gateway_retains_its_policy_after_a_failed_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let bundle = openshell_bootstrap::pki::generate_pki(&[]).unwrap();
+        let files = TlsConfig {
+            cert_path: dir.join("cert"),
+            key_path: dir.join("key"),
+            client_ca_path: Some(dir.join("ca")),
+            require_client_auth: false,
+            require_post_quantum: true,
+            external_cert_path: None,
+            external_key_path: None,
+            external_server_names: Vec::new(),
+        };
+        std::fs::write(&files.cert_path, &bundle.server_cert_pem).unwrap();
+        std::fs::write(&files.key_path, &bundle.server_key_pem).unwrap();
+        std::fs::write(dir.join("ca"), &bundle.ca_cert_pem).unwrap();
+        let listener = TlsAcceptor::from_config(&files).unwrap();
+        assert_eq!(listener.config.load().send_tls13_tickets, 0);
+        listener.reload().unwrap();
+        let current = listener.config.load_full();
+        assert_eq!(current.send_tls13_tickets, 0);
+        let provider = current.crypto_provider();
+        assert_eq!(provider.cipher_suites.len(), 1);
+        assert_eq!(
+            provider.cipher_suites[0].suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
+        assert_eq!(provider.kx_groups.len(), 1);
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        let classical =
+            openshell_crypto::pki::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(dir.join("ca"), classical.cert.pem()).unwrap();
+        assert!(listener.reload().is_err());
+        std::fs::write(dir.join("ca"), bundle.ca_cert_pem).unwrap();
+        std::fs::write(&files.cert_path, classical.cert.pem()).unwrap();
+        std::fs::write(&files.key_path, classical.key_pair.serialize_pem().unwrap()).unwrap();
+        assert!(listener.reload().is_err());
+        assert!(Arc::ptr_eq(&current, &listener.config.load_full()));
+    }
+
     #[test]
     fn test_build_server_config() {
         let dir = tempfile::tempdir().expect("failed to create tempdir");
         let _ = generate_test_certs_with_ca(dir.path());
 
-        let config = build_server_config(
+        let acceptor = TlsAcceptor::from_files(
             &dir.path().join("server-cert.pem"),
             &dir.path().join("server-key.pem"),
             Some(&dir.path().join("ca.pem")),
             false,
             None,
             None,
-            &[],
+            Vec::new(),
         )
         .expect("failed to build server config");
 
+        let config = acceptor.config.load();
+        assert!(config.send_tls13_tickets > 0);
         assert!(config.alpn_protocols.contains(&b"h2".to_vec()));
         assert!(config.alpn_protocols.contains(&b"http/1.1".to_vec()));
     }

@@ -62,6 +62,10 @@ behavior are the same on all of them. The **supervisor** presents a
 sandbox-specific credential, as described in
 [How Components Authenticate](#how-components-authenticate).
 
+The sandbox presents a launch-specific ML-DSA-87 certificate. The supervisor
+verifies its issuing CA over TLS 1.3 with X25519MLKEM768 and AES-256-GCM.
+Each connection performs a full TLS handshake.
+
 ![OpenShell Sandbox Protocol showing the trusted supervisor and the network-isolated sandbox connected by one authenticated connection with separate control, DNS, and per-connection TCP streams. The agent reaches the supervisor only through the sandbox.](../images/openshell-sandbox-protocol.svg)
 
 Each TCP connection gets its own stream with its own backpressure, so a slow

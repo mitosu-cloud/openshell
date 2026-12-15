@@ -1098,12 +1098,13 @@ mod tests {
             peer_endpoint: peer_endpoint.into(),
         };
         let members = vec![
-            member("gw-1", "http://gw-1"),
-            member("gw-2", "http://gw-2"),
+            member("gw-1", "https://gw-1"),
+            member("gw-2", "https://gw-2"),
             member("gw-3", "local://unreachable"),
             member("gw-4", ""),
+            member("gw-5", "http://gw-5"),
         ];
-        assert_eq!(peer_endpoints(members, "gw-1"), vec!["http://gw-2"]);
+        assert_eq!(peer_endpoints(members, "gw-1"), vec!["https://gw-2"]);
     }
 
     #[tokio::test]

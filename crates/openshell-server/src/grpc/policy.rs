@@ -23153,7 +23153,7 @@ mod tests {
     fn config_revision_changes_when_supervisor_middleware_services_change() {
         let policy = ProtoSandboxPolicy::default();
         let settings = HashMap::new();
-        let service = openshell_core::proto::SupervisorMiddlewareService {
+        let mut service = openshell_core::proto::SupervisorMiddlewareService {
             name: "local-guard".into(),
             grpc_endpoint: "http://127.0.0.1:50051".into(),
             max_payload_bytes: 1024,
@@ -23161,9 +23161,17 @@ mod tests {
         };
 
         let without = compute_config_revision(Some(&policy), &settings, PolicySource::Sandbox, &[]);
-        let with =
+        let with = compute_config_revision(
+            Some(&policy),
+            &settings,
+            PolicySource::Sandbox,
+            std::slice::from_ref(&service),
+        );
+        service.require_post_quantum_transport = true;
+        let managed =
             compute_config_revision(Some(&policy), &settings, PolicySource::Sandbox, &[service]);
         assert_ne!(without, with);
+        assert_ne!(with, managed);
     }
 
     #[test]

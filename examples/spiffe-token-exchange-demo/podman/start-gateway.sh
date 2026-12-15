@@ -107,7 +107,7 @@ write_gateway_config() {
 
     mkdir -p "$jwt_dir"
     if [[ ! -s "${jwt_dir}/signing.pem" ]]; then
-        openssl genpkey -algorithm ed25519 -out "${jwt_dir}/signing.pem" >/dev/null 2>&1
+        openssl genpkey -algorithm ML-DSA-87 -provparam ml-dsa.output_formats=seed-only -out "${jwt_dir}/signing.pem" >/dev/null 2>&1
         openssl pkey -in "${jwt_dir}/signing.pem" -pubout -out "${jwt_dir}/public.pem" >/dev/null 2>&1
         openssl rand -hex 8 >"${jwt_dir}/kid"
     fi

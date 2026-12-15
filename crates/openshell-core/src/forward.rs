@@ -923,26 +923,27 @@ pub fn shell_escape(value: &str) -> String {
     format!("'{escaped}'")
 }
 
+/// Local environment entry consumed by the SSH proxy in token mode.
+pub const SSH_PROXY_TOKEN_ENV: &str = "OPENSHELL_SSH_PROXY_TOKEN";
+
 /// Build the SSH `ProxyCommand` string used to tunnel to a sandbox.
 ///
 /// Every interpolated argument is shell-escaped so that server-supplied values
-/// (gateway URL, sandbox name, workspace, token, gateway name) cannot inject shell
+/// (gateway URL, sandbox name, workspace, gateway name) cannot inject shell
 /// metacharacters into the command that OpenSSH executes via `/bin/sh -c`.
 pub fn build_proxy_command(
     exe: &str,
     gateway_url: &str,
     sandbox_name: &str,
     workspace: &str,
-    token: &str,
     gateway_name: &str,
 ) -> String {
     format!(
-        "{} ssh-proxy --gateway {} --sandbox {} --workspace {} --token {} --gateway-name {}",
+        "{} ssh-proxy --gateway {} --sandbox {} --workspace {} --gateway-name {}",
         shell_escape(exe),
         shell_escape(gateway_url),
         shell_escape(sandbox_name),
         shell_escape(workspace),
-        shell_escape(token),
         shell_escape(gateway_name),
     )
 }
@@ -952,20 +953,64 @@ pub fn build_proxy_command(
 /// Every sandbox is addressed as the host `sandbox`, so a user's `ControlMaster`
 /// or `ControlPath` would reuse one sandbox's connection for another. Command
 /// line options beat `ssh_config`, so connection sharing is turned off here.
-pub fn sandbox_ssh_args(proxy_command: &str, log_level: &str) -> Vec<String> {
-    [
-        format!("ProxyCommand={proxy_command}"),
-        "StrictHostKeyChecking=no".to_string(),
-        "UserKnownHostsFile=/dev/null".to_string(),
-        "GlobalKnownHostsFile=/dev/null".to_string(),
-        format!("LogLevel={log_level}"),
-        "ControlMaster=no".to_string(),
-        "ControlPath=none".to_string(),
-        "ControlPersist=no".to_string(),
-    ]
-    .into_iter()
-    .flat_map(|option| ["-o".to_string(), option])
-    .collect()
+pub fn sandbox_ssh_args(proxy_command: &str, log_level: &str, pin: &SandboxHostPin) -> Vec<String> {
+    let mut options = pin.ssh_options();
+    options.push(format!("ProxyCommand={proxy_command}"));
+    options.push(format!("LogLevel={log_level}"));
+    options
+        .into_iter()
+        .flat_map(|option| ["-o".to_string(), option])
+        .collect()
+}
+
+/// SHA-256 fingerprint received from the gateway for this sandbox.
+#[derive(Clone, Debug)]
+pub struct SandboxHostPin(String);
+
+impl SandboxHostPin {
+    pub fn parse(value: &str) -> std::result::Result<Self, SshSessionResponseError> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+        let valid = value.strip_prefix("SHA256:").is_some_and(|digest| {
+            digest.len() == 43
+                && STANDARD_NO_PAD
+                    .decode(digest)
+                    .is_ok_and(|bytes| bytes.len() == 32)
+        });
+        if !valid {
+            return Err(SshSessionResponseError::InvalidChars {
+                field: "host_key_fingerprint",
+            });
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Only the key whose OpenSSH fingerprint equals the gateway pin enters known_hosts.
+    pub fn ssh_options(&self) -> Vec<String> {
+        let mut options = [
+            "FingerprintHash=sha256",
+            "HostKeyAlias=sandbox",
+            "StrictHostKeyChecking=yes",
+            "UserKnownHostsFile=/dev/null",
+            "GlobalKnownHostsFile=/dev/null",
+            "VerifyHostKeyDNS=no",
+            "CheckHostIP=no",
+            "UpdateHostKeys=no",
+            "HostKeyAlgorithms=ssh-mldsa44-ed25519",
+            "KexAlgorithms=mlkem768x25519-sha256",
+            "Ciphers=aes256-gcm@openssh.com",
+            "PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519",
+            "PasswordAuthentication=no",
+            "KbdInteractiveAuthentication=no",
+            "ControlMaster=no",
+            "ControlPath=none",
+            "ControlPersist=no",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        // OpenSSH supplies %f and %K from the host key presented during this exchange.
+        options.push(format!(r#"KnownHostsCommand=/usr/bin/awk -v expected={} -v actual=%f -v key=%K 'BEGIN {{ if (actual == expected) print "sandbox ssh-mldsa44-ed25519", key }}'"#, self.0));
+        options
+    }
 }
 
 /// Error returned when a `CreateSshSessionResponse` fails validation.
@@ -990,7 +1035,6 @@ pub enum SshSessionResponseError {
 const MAX_SANDBOX_ID_LEN: usize = 128;
 const MAX_TOKEN_LEN: usize = 4096;
 const MAX_GATEWAY_HOST_LEN: usize = 253;
-const MAX_FINGERPRINT_LEN: usize = 256;
 
 fn is_sandbox_id_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
@@ -1008,10 +1052,6 @@ fn is_gateway_host_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
 }
 
-fn is_fingerprint_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b':' | b'+' | b'/' | b'=' | b'-')
-}
-
 /// Validate a `CreateSshSessionResponse` before any of its fields are used to
 /// build a shell command or config file.
 ///
@@ -1021,7 +1061,7 @@ fn is_fingerprint_byte(b: u8) -> bool {
 /// catches gateway bugs or tampering early.
 pub fn validate_ssh_session_response(
     resp: &crate::proto::CreateSshSessionResponse,
-) -> std::result::Result<(), SshSessionResponseError> {
+) -> std::result::Result<SandboxHostPin, SshSessionResponseError> {
     validate_field(
         "sandbox_id",
         &resp.sandbox_id,
@@ -1042,20 +1082,7 @@ pub fn validate_ssh_session_response(
     if resp.gateway_port == 0 || resp.gateway_port > u32::from(u16::MAX) {
         return Err(SshSessionResponseError::InvalidPort);
     }
-    if !resp.host_key_fingerprint.is_empty() {
-        if resp.host_key_fingerprint.len() > MAX_FINGERPRINT_LEN {
-            return Err(SshSessionResponseError::TooLong {
-                field: "host_key_fingerprint",
-                max: MAX_FINGERPRINT_LEN,
-            });
-        }
-        if !resp.host_key_fingerprint.bytes().all(is_fingerprint_byte) {
-            return Err(SshSessionResponseError::InvalidChars {
-                field: "host_key_fingerprint",
-            });
-        }
-    }
-    Ok(())
+    SandboxHostPin::parse(&resp.host_key_fingerprint)
 }
 
 fn validate_field(
@@ -1247,7 +1274,7 @@ mod tests {
             gateway_scheme: "https".to_string(),
             gateway_host: "gateway.example.com".to_string(),
             gateway_port: 443,
-            host_key_fingerprint: String::new(),
+            host_key_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
             expiration_time: None,
         }
     }
@@ -1265,10 +1292,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_ssh_session_response_accepts_optional_fingerprint() {
-        let mut r = valid_session_response();
-        r.host_key_fingerprint = "SHA256:abcd+/=".to_string();
-        assert!(validate_ssh_session_response(&r).is_ok());
+    fn validate_ssh_session_response_rejects_invalid_pins() {
+        for invalid in ["", "SHA256:abcd+/=", "MD5:00", "SHA256:$(touch)"] {
+            let mut r = valid_session_response();
+            r.host_key_fingerprint = invalid.into();
+            assert!(validate_ssh_session_response(&r).is_err());
+        }
     }
 
     #[test]
@@ -1354,7 +1383,6 @@ mod tests {
             "https://gw:443/connect",
             "x$(touch /tmp/pwn)x",
             "ws; touch /tmp/pwn",
-            "tok`id`",
             "gw-name",
         );
 
@@ -1373,7 +1401,7 @@ mod tests {
     fn build_proxy_command_empty_values_quote_rather_than_vanish() {
         // An empty value must become `''` rather than disappearing — otherwise
         // downstream argv splitting would misalign.
-        let cmd = build_proxy_command("exe", "gw", "", "", "tok", "name");
+        let cmd = build_proxy_command("exe", "gw", "", "", "name");
         assert!(cmd.contains("--sandbox ''"));
         assert!(cmd.contains("--workspace ''"));
     }
@@ -1385,18 +1413,18 @@ mod tests {
             "gw",
             "sb-123",
             "workspace-1",
-            "tok.456",
             "name_1",
         );
         assert_eq!(
             cmd,
-            "/usr/local/bin/openshell ssh-proxy --gateway gw --sandbox sb-123 --workspace workspace-1 --token tok.456 --gateway-name name_1"
+            "/usr/local/bin/openshell ssh-proxy --gateway gw --sandbox sb-123 --workspace workspace-1 --gateway-name name_1"
         );
     }
 
     #[test]
     fn sandbox_ssh_args_disable_connection_sharing() {
-        let args = sandbox_ssh_args("openshell ssh-proxy", "DEBUG");
+        let pin = validate_ssh_session_response(&valid_session_response()).unwrap();
+        let args = sandbox_ssh_args("openshell ssh-proxy", "DEBUG", &pin);
         let options: Vec<&str> = args
             .chunks(2)
             .map(|pair| {
@@ -1406,7 +1434,15 @@ mod tests {
             .collect();
         assert!(options.contains(&"ProxyCommand=openshell ssh-proxy"));
         assert!(options.contains(&"LogLevel=DEBUG"));
-        for option in ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"] {
+        for option in [
+            "ControlMaster=no",
+            "ControlPath=none",
+            "ControlPersist=no",
+            "StrictHostKeyChecking=yes",
+            "HostKeyAlgorithms=ssh-mldsa44-ed25519",
+            "KexAlgorithms=mlkem768x25519-sha256",
+            "Ciphers=aes256-gcm@openssh.com",
+        ] {
             assert!(options.contains(&option), "missing {option}");
         }
     }

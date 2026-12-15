@@ -361,7 +361,7 @@ mod tests {
         SessionTokenProfile, SessionVerificationKey,
     };
     use openshell_core::sandbox_generation::SandboxGenerationId;
-    use rcgen::PKCS_ED25519;
+    use rcgen::PKCS_ML_DSA_87;
 
     use super::*;
 
@@ -380,11 +380,12 @@ mod tests {
         SandboxProtocolAuthenticator,
         openshell_core::jwt::MintedSessionToken,
     ) {
-        let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519).expect("generate key");
+        let key =
+            openshell_crypto::pki::generate_keypair_for(&PKCS_ML_DSA_87).expect("generate key");
         let public_key_pem = key.public_key_pem().into_bytes();
         let clock: Arc<dyn JwtClock> = Arc::new(FixedClock);
         let sandbox_id = SandboxId::parse("sandbox-a").expect("sandbox ID");
-        let issuer = SessionJwtIssuer::from_ed25519_pem(
+        let issuer = SessionJwtIssuer::from_ml_dsa_87_pem(
             key.serialize_pem().unwrap().as_bytes(),
             "current",
             "test",

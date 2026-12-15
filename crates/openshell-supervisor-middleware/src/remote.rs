@@ -10,7 +10,8 @@ use openshell_core::proto::middleware::v1::http_response_pre_return_client::Http
 use openshell_core::proto::middleware::v1::supervisor_middleware_client::SupervisorMiddlewareClient;
 use openshell_core::proto::{
     HttpRequestEvaluation, HttpRequestResult, HttpResponseEvent, MiddlewareDescribeRequest,
-    MiddlewareManifest, ValidateConfigRequest, ValidateConfigResponse, WebSocketSessionEvent,
+    MiddlewareManifest, SupervisorMiddlewareService, ValidateConfigRequest, ValidateConfigResponse,
+    WebSocketSessionEvent,
 };
 use openshell_extension_core::{
     BearerTokenInterceptor, BearerTokenSlot, ExtensionChannelConfig, ExtensionServerTrust,
@@ -35,21 +36,11 @@ pub struct GrpcMiddlewareService {
 impl GrpcMiddlewareService {
     /// Connect an operator registration and wrap its generated gRPC client.
     pub async fn connect(
-        registration_name: &str,
-        grpc_endpoint: &str,
-        tls_ca_cert_pem: &[u8],
+        registration: &SupervisorMiddlewareService,
         bearer: Option<BearerTokenSlot>,
     ) -> Result<Self> {
         Ok(Self {
-            service: Arc::new(
-                RemoteMiddlewareService::connect(
-                    registration_name,
-                    grpc_endpoint,
-                    tls_ca_cert_pem,
-                    bearer,
-                )
-                .await?,
-            ),
+            service: Arc::new(RemoteMiddlewareService::connect(registration, bearer).await?),
         })
     }
 
@@ -127,24 +118,32 @@ pub struct RemoteMiddlewareService {
 
 impl RemoteMiddlewareService {
     pub async fn connect(
-        registration_name: &str,
-        grpc_endpoint: &str,
-        tls_ca_cert_pem: &[u8],
+        registration: &SupervisorMiddlewareService,
         bearer: Option<BearerTokenSlot>,
     ) -> Result<Self> {
-        let mut config = ExtensionChannelConfig::new(grpc_endpoint);
-        if !tls_ca_cert_pem.is_empty() {
-            config = config
-                .with_server_trust(ExtensionServerTrust::CustomCaPem(tls_ca_cert_pem.to_vec()));
+        let grpc_endpoint = &registration.grpc_endpoint;
+        let ca = &registration.tls_ca_cert_pem;
+        let channel = if registration.require_post_quantum_transport {
+            if bearer.is_none() {
+                return Err(miette::miette!(
+                    "managed middleware registration '{}' is missing its extension credential",
+                    registration.name
+                ));
+            }
+            openshell_core::gateway_transport::connect_tls(grpc_endpoint, None, ca, None).await
+        } else {
+            let mut config = ExtensionChannelConfig::new(grpc_endpoint);
+            if !ca.is_empty() {
+                config = config.with_server_trust(ExtensionServerTrust::CustomCaPem(ca.clone()));
+            }
+            connect_channel(&config).await.into_diagnostic()
         }
-        let channel = connect_channel(&config)
-            .await
-            .into_diagnostic()
-            .wrap_err_with(|| {
-                format!(
-                    "middleware registration '{registration_name}' could not connect to {grpc_endpoint}"
-                )
-            })?;
+        .wrap_err_with(|| {
+            format!(
+                "middleware registration '{}' could not connect to its endpoint",
+                registration.name
+            )
+        })?;
         let interceptor =
             bearer.map_or_else(BearerTokenInterceptor::disabled, |slot| slot.interceptor());
         let channel = InterceptedService::new(channel, interceptor);

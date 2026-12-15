@@ -2386,8 +2386,10 @@ type SupervisorMiddlewareService struct {
 	// no bearer credential; supervisors must not request one. Intended only for
 	// trusted-network development deployments.
 	AllowInsecureTransport bool `protobuf:"varint,7,opt,name=allow_insecure_transport,json=allowInsecureTransport,proto3" json:"allow_insecure_transport,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// Gateway-owned requirement for authenticated post-quantum HTTPS.
+	RequirePostQuantumTransport bool `protobuf:"varint,8,opt,name=require_post_quantum_transport,json=requirePostQuantumTransport,proto3" json:"require_post_quantum_transport,omitempty"`
+	unknownFields               protoimpl.UnknownFields
+	sizeCache                   protoimpl.SizeCache
 }
 
 func (x *SupervisorMiddlewareService) Reset() {
@@ -2465,6 +2467,13 @@ func (x *SupervisorMiddlewareService) GetAudience() string {
 func (x *SupervisorMiddlewareService) GetAllowInsecureTransport() bool {
 	if x != nil {
 		return x.AllowInsecureTransport
+	}
+	return false
+}
+
+func (x *SupervisorMiddlewareService) GetRequirePostQuantumTransport() bool {
+	if x != nil {
+		return x.RequirePostQuantumTransport
 	}
 	return false
 }
@@ -2669,7 +2678,7 @@ const file_sandbox_proto_rawDesc = "" +
 	"\x11settings_revision\x18\x11 \x01(\x04R\x10settingsRevision\x1ac\n" +
 	"\rSettingsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12<\n" +
-	"\x05value\x18\x02 \x01(\v2&.openshell.sandbox.v1.EffectiveSettingR\x05value:\x028\x01\"\xd2\x02\n" +
+	"\x05value\x18\x02 \x01(\v2&.openshell.sandbox.v1.EffectiveSettingR\x05value:\x028\x01\"\x97\x03\n" +
 	"\x1bSupervisorMiddlewareService\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12#\n" +
 	"\rgrpc_endpoint\x18\x02 \x01(\tR\fgrpcEndpoint\x12*\n" +
@@ -2677,7 +2686,8 @@ const file_sandbox_proto_rawDesc = "" +
 	"\x0frequest_timeout\x18h \x01(\v2\x19.google.protobuf.DurationR\x0erequestTimeout\x12%\n" +
 	"\x0ftls_ca_cert_pem\x18\x05 \x01(\fR\ftlsCaCertPem\x12\x1a\n" +
 	"\baudience\x18\x06 \x01(\tR\baudience\x128\n" +
-	"\x18allow_insecure_transport\x18\a \x01(\bR\x16allowInsecureTransportJ\x04\b\x04\x10\x05R\atimeout*\x97\x01\n" +
+	"\x18allow_insecure_transport\x18\a \x01(\bR\x16allowInsecureTransport\x12C\n" +
+	"\x1erequire_post_quantum_transport\x18\b \x01(\bR\x1brequirePostQuantumTransportJ\x04\b\x04\x10\x05R\atimeout*\x97\x01\n" +
 	"\x0eNetworkTlsMode\x12 \n" +
 	"\x1cNETWORK_TLS_MODE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15NETWORK_TLS_MODE_SKIP\x10\x01\x12\"\n" +

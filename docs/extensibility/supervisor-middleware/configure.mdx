@@ -49,7 +49,7 @@ timeout = "500ms"
 </ParamField>
 
 <ParamField path="tls_ca_cert_path" type="string">
-  Private CA for the service certificate. Without it, OpenShell uses platform trust roots.
+  Private CA for the service certificate. Managed post-quantum connections require an explicit ML-DSA-87 issuing CA. Compatibility connections use platform trust roots when this field is omitted.
 </ParamField>
 
 <ParamField path="audience" type="string" default="urn:openshell:extension:middleware:<name>">
@@ -57,12 +57,14 @@ timeout = "500ms"
 </ParamField>
 
 <ParamField path="allow_insecure_transport" type="boolean" default="false">
-  Allows a plaintext `http://` endpoint with no authentication. Use it for local development or on a network that already authenticates callers.
+  Allows a plaintext `http://` endpoint with no authentication in compatibility deployments. Use it for local development or on a network that already authenticates callers.
 </ParamField>
 
 At startup, the gateway contacts every registered service to read its capabilities and verify [protocol compatibility](/extensibility/overview#protocol-negotiation). The gateway does not start if a service is unavailable or incompatible. [Gateway Configuration](/how-it-works/gateways/configuration#supervisor-middleware-services) describes the full TOML context.
 
 When the gateway has JWT signing configured, OpenShell authenticates every call to your service with a short-lived token. [Authenticating Extensions](/extensibility/overview#authenticating-extensions) describes how your service validates it.
+
+With managed post-quantum TLS enabled, both callers require HTTPS with the configured issuing CA and hostname, TLS 1.3, X25519MLKEM768, AES-256-GCM and HTTP/2. Use supervisors that support this profile to receive middleware credentials. When a running supervisor receives the managed requirement, it retires the previous compatibility connection before establishing the new one.
 
 ## Attach Middleware in Policy
 

@@ -9,10 +9,10 @@
 //! envelope cryptography.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -556,66 +556,94 @@ fn decode_key_encryption_key_base64(value: &str) -> Result<[u8; KEY_LEN], String
 }
 
 fn load_or_create_file_key_encryption_key(path: &Path) -> CoreResult<[u8; KEY_LEN]> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            openshell_core::paths::set_file_owner_only(path).map_err(|err| {
-                Error::config(format!(
-                    "failed to restrict default credential storage key-encryption key '{}': {err}",
-                    path.display()
-                ))
-            })?;
-            return fixed_bytes::<KEY_LEN>(&bytes).map_err(|()| {
-                Error::config(format!(
-                    "[openshell.gateway.credential_storage] key_encryption_key_path '{}' must contain exactly 32 bytes",
-                    path.display()
-                ))
-            });
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(Error::config(format!(
-                "failed to read default credential storage key-encryption key '{}': {err}",
-                path.display()
-            )));
-        }
-    }
-
-    openshell_core::paths::ensure_parent_dir_restricted(path).map_err(|err| {
+    let key_error = |error| {
         Error::config(format!(
-            "failed to prepare default credential storage key-encryption key directory '{}': {err}",
+            "credential storage key-encryption key '{}': {error}",
             path.display()
         ))
-    })?;
-    let key_encryption_key = random_bytes_core::<KEY_LEN>()?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    match options.open(path) {
-        Ok(mut file) => {
-            if let Err(err) = file.write_all(&key_encryption_key) {
-                let _ = fs::remove_file(path);
-                return Err(Error::config(format!(
-                    "failed to write default credential storage key-encryption key '{}': {err}",
-                    path.display()
-                )));
-            }
-            openshell_core::paths::set_file_owner_only(path).map_err(|err| {
-                Error::config(format!(
-                    "failed to restrict default credential storage key-encryption key '{}': {err}",
-                    path.display()
-                ))
-            })?;
-            Ok(key_encryption_key)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            load_or_create_file_key_encryption_key(path)
-        }
-        Err(err) => Err(Error::config(format!(
-            "failed to create default credential storage key-encryption key '{}': {err}",
-            path.display()
-        ))),
+    };
+    match read_key_file(path) {
+        Ok(key) => return Ok(key),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(key_error(error)),
     }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::config("credential storage key path has no parent directory"))?;
+    openshell_core::paths::create_dir_restricted(parent).map_err(|error| {
+        Error::config(format!(
+            "could not prepare credential storage key directory '{}': {error}",
+            parent.display()
+        ))
+    })?;
+
+    let key = random_bytes_core::<KEY_LEN>()?;
+    let mut pending = tempfile::NamedTempFile::new_in(parent).map_err(key_error)?;
+    #[cfg(unix)]
+    pending
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(key_error)?;
+    pending.write_all(&key).map_err(key_error)?;
+    pending.as_file().sync_all().map_err(key_error)?;
+    match pending.persist_noclobber(path) {
+        Ok(_) => {
+            #[cfg(unix)]
+            File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(key_error)?;
+            Ok(key)
+        }
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            read_key_file(path).map_err(key_error)
+        }
+        Err(error) => Err(key_error(error.error)),
+    }
+}
+
+fn read_key_file(path: &Path) -> io::Result<[u8; KEY_LEN]> {
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        File::from(open(path, flags, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let mut file = File::open(path)?;
+
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    if metadata.uid() != rustix::process::geteuid().as_raw()
+        || !matches!(metadata.mode() & 0o7777, 0o400 | 0o600)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "key file must be owned by the gateway user with mode 0400 or 0600",
+        ));
+    }
+    let invalid_length = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("key file must contain exactly {KEY_LEN} bytes"),
+        )
+    };
+    if metadata.len() != KEY_LEN as u64 {
+        return Err(invalid_length());
+    }
+
+    let mut key = [0; KEY_LEN];
+    file.read_exact(&mut key)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(invalid_length());
+    }
+    Ok(key)
 }
 
 fn new_handle_id() -> Result<String, Status> {
@@ -911,6 +939,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::{Arc, Mutex};
     use tonic::Code;
 
@@ -1246,6 +1275,65 @@ mod tests {
         assert!(err.contains("32 bytes"));
         assert!(decode_key_encryption_key_base64(&BASE64.encode([1_u8; KEY_LEN])).is_ok());
         assert!(decode_key_encryption_key_base64(&BASE64_NO_PAD.encode([1_u8; KEY_LEN])).is_ok());
+    }
+
+    #[test]
+    fn concurrent_initialization_uses_one_complete_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let key_path = directory.path().join("storage.key");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        load_or_create_file_key_encryption_key(&key_path).unwrap()
+                    })
+                })
+                .collect();
+            for reader in readers {
+                assert_eq!(reader.join().unwrap(), read_key_file(&key_path).unwrap());
+            }
+        });
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_key_requires_a_regular_private_file_of_exact_length() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let key_path = directory.path().join("storage.key");
+        let expected = [42; KEY_LEN];
+        fs::write(&key_path, expected).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = read_key_file(&key_path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::metadata(&key_path).unwrap().mode() & 0o777, 0o644);
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            load_or_create_file_key_encryption_key(&key_path).unwrap(),
+            expected
+        );
+
+        let link = directory.path().join("alias.key");
+        symlink(&key_path, &link).unwrap();
+        assert!(load_or_create_file_key_encryption_key(&link).is_err());
+        assert!(load_or_create_file_key_encryption_key(directory.path()).is_err());
+        assert_eq!(fs::read(&key_path).unwrap(), expected);
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        for size in [KEY_LEN - 1, KEY_LEN + 1] {
+            fs::write(&key_path, vec![0; size]).unwrap();
+            assert_eq!(
+                read_key_file(&key_path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(load_or_create_file_key_encryption_key(&key_path).is_err());
+            assert_eq!(fs::metadata(&key_path).unwrap().len(), size as u64);
+        }
     }
 
     #[cfg(unix)]

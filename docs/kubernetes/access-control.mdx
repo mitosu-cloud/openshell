@@ -105,6 +105,7 @@ helm upgrade openshell \
   oci://ghcr.io/nvidia/openshell/helm-chart \
   --version <version> \
   --namespace openshell \
+  --set server.tls.requirePostQuantum=false \
   --set server.disableTls=true \
   --set 'gatewayConfig.openshell\.gateway\.auth.allow_unauthenticated_users=true'
 ```

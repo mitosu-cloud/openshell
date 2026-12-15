@@ -506,4 +506,6 @@ message SupervisorMiddlewareService {
   // no bearer credential; supervisors must not request one. Intended only for
   // trusted-network development deployments.
   bool allow_insecure_transport = 7;
+  // Gateway-owned requirement for authenticated post-quantum HTTPS.
+  bool require_post_quantum_transport = 8;
 }

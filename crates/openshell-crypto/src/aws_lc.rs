@@ -7,20 +7,23 @@ use crate::{Capabilities, CryptoBackend, CryptoError, Digest, FipsState, Protoco
 use aws_lc_rs::{
     aead, digest,
     rand::{SecureRandom, SystemRandom},
+    signature::{KeyPair as _, ML_DSA_87_SIGNING, PqdsaKeyPair},
 };
 
 pub struct AwsLc;
-struct Sha256(digest::Context);
+struct ShaContext(digest::Context);
 
-impl Digest for Sha256 {
+impl<const N: usize> Digest<N> for ShaContext {
     fn update(&mut self, bytes: &[u8]) -> Result<(), CryptoError> {
         self.0.update(bytes);
         Ok(())
     }
-    fn finish(self: Box<Self>) -> Result<[u8; 32], CryptoError> {
-        let mut output = [0; 32];
-        output.copy_from_slice(self.0.finish().as_ref());
-        Ok(output)
+    fn finish(self: Box<Self>) -> Result<[u8; N], CryptoError> {
+        self.0
+            .finish()
+            .as_ref()
+            .try_into()
+            .map_err(|_| CryptoError::Operation)
     }
 }
 
@@ -30,12 +33,13 @@ impl CryptoBackend for AwsLc {
             backend: "aws-lc",
             provider_version: None,
             fips: FipsState::NotVerified,
-            primitives: &["CSPRNG", "SHA-256", "AES-256-GCM"],
+            primitives: &["CSPRNG", "SHA-256", "SHA-512", "AES-256-GCM"],
             key_algorithms: &[
                 "ECDSA-P256-SHA256",
                 "ECDSA-P384-SHA384",
                 "ECDSA-P521-SHA512",
                 "Ed25519",
+                "ML-DSA-87",
             ],
         }
     }
@@ -45,7 +49,10 @@ impl CryptoBackend for AwsLc {
             .map_err(|_| CryptoError::Random)
     }
     fn sha256_digest(&self) -> Result<Box<dyn Digest>, CryptoError> {
-        Ok(Box::new(Sha256(digest::Context::new(&digest::SHA256))))
+        Ok(Box::new(ShaContext(digest::Context::new(&digest::SHA256))))
+    }
+    fn sha512_digest(&self) -> Result<Box<dyn Digest<64>>, CryptoError> {
+        Ok(Box::new(ShaContext(digest::Context::new(&digest::SHA512))))
     }
     fn seal(
         &self,
@@ -103,13 +110,89 @@ impl ProtocolBackend for AwsLc {
         wrap_key(rcgen::KeyPair::generate_for(algorithm)?)
     }
     fn import_keypair_pem(&self, pem: &str) -> Result<crate::pki::KeyPair, rcgen::Error> {
-        wrap_key(rcgen::KeyPair::from_pem(pem)?)
+        match rcgen::KeyPair::from_pem(pem) {
+            Ok(key) => wrap_key(key),
+            Err(error) => {
+                let block = pem::parse(pem).map_err(|_| rcgen::Error::CouldNotParseKeyPair)?;
+                if block.tag() != "PRIVATE KEY" {
+                    return Err(error);
+                }
+                MlDsa87Key::from_pkcs8(block.contents())
+            }
+        }
     }
     fn import_keypair_der(&self, der: &[u8]) -> Result<crate::pki::KeyPair, rcgen::Error> {
-        wrap_key(rcgen::KeyPair::try_from(der)?)
+        match rcgen::KeyPair::try_from(der) {
+            Ok(key) => wrap_key(key),
+            Err(_) => MlDsa87Key::from_pkcs8(der),
+        }
+    }
+    fn gateway_token_signer(
+        &self,
+        pkcs8: &[u8],
+    ) -> Result<std::sync::Arc<dyn crate::jwt::managed::TokenSigner>, CryptoError> {
+        use ml_dsa::pkcs8::DecodePrivateKey as _;
+        let key = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_pkcs8_der(pkcs8)
+            .map_err(|_| CryptoError::Operation)?;
+        Ok(std::sync::Arc::new(key))
+    }
+    fn verify_gateway_token(
+        &self,
+        public: &[u8],
+        input: &[u8],
+        signature: &[u8],
+    ) -> Result<(), CryptoError> {
+        aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_87, public)
+            .verify(input, signature)
+            .map_err(|_| CryptoError::Authentication)
     }
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider {
         &jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
+    }
+}
+
+// The deterministic FIPS 204 variant preserves a refresh successor's bytes across retries.
+impl crate::jwt::managed::TokenSigner for ml_dsa::SigningKey<ml_dsa::MlDsa87> {
+    fn sign(&self, input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        use ml_dsa::Signer as _;
+        let signature = self.try_sign(input).map_err(|_| CryptoError::Operation)?;
+        Ok(signature.encode().to_vec())
+    }
+    fn public_key(&self) -> Vec<u8> {
+        use ml_dsa::Keypair as _;
+        self.verifying_key().encode().to_vec()
+    }
+}
+
+struct MlDsa87Key(PqdsaKeyPair);
+
+impl MlDsa87Key {
+    fn from_pkcs8(der: &[u8]) -> Result<crate::pki::KeyPair, rcgen::Error> {
+        let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_87_SIGNING, der)
+            .map_err(|_| rcgen::Error::CouldNotParseKeyPair)?;
+        crate::pki::KeyPair::new(Box::new(Self(key)))
+    }
+}
+
+impl crate::pki::SigningKey for MlDsa87Key {
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ML_DSA_87
+    }
+    fn public_key_raw(&self) -> &[u8] {
+        self.0.public_key().as_ref()
+    }
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        let mut signature = vec![0; ML_DSA_87_SIGNING.signature_len()];
+        self.0
+            .sign(message, &mut signature)
+            .map_err(|_| rcgen::Error::RemoteKeyError)?;
+        Ok(signature)
+    }
+    fn export_pkcs8_der(&self) -> Result<Vec<u8>, rcgen::Error> {
+        self.0
+            .to_pkcs8v1()
+            .map(|key| key.as_ref().to_vec())
+            .map_err(|_| rcgen::Error::RemoteKeyError)
     }
 }
 
@@ -166,6 +249,7 @@ fn wrap_key(mut material: rcgen::KeyPair) -> Result<crate::pki::KeyPair, rcgen::
     }
     let scheme = match material.algorithm() {
         a if a == &rcgen::PKCS_ED25519 => SignatureScheme::ED25519,
+        a if a == &rcgen::PKCS_ML_DSA_87 => SignatureScheme::ML_DSA_87,
         a if a == &rcgen::PKCS_ECDSA_P256_SHA256 => SignatureScheme::ECDSA_NISTP256_SHA256,
         a if a == &rcgen::PKCS_ECDSA_P384_SHA384 => SignatureScheme::ECDSA_NISTP384_SHA384,
         a if a == &rcgen::PKCS_ECDSA_P521_SHA512 => SignatureScheme::ECDSA_NISTP521_SHA512,
@@ -208,6 +292,7 @@ mod tests {
             &rcgen::PKCS_ECDSA_P256_SHA256,
             &rcgen::PKCS_ECDSA_P384_SHA384,
             &rcgen::PKCS_ED25519,
+            &rcgen::PKCS_ML_DSA_87,
             &rcgen::PKCS_ECDSA_P521_SHA512,
         ] {
             let native = rcgen::KeyPair::generate_for(algorithm).unwrap();

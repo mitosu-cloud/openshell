@@ -4,6 +4,8 @@
 //! JWT adapter preserving jsonwebtoken's algorithm binding and claims validation.
 //! Existing process defaults are retained for compatibility with embedded users.
 
+pub mod managed;
+
 /// Sign claims without changing the caller's algorithm, headers, or key format.
 pub fn encode<T: serde::Serialize>(
     header: &jsonwebtoken::Header,

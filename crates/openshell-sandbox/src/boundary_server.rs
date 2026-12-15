@@ -4104,7 +4104,6 @@ mod linux {
     fn load_tls_server_config(
         tls: &openshell_sandbox_backend::boundary_protocol::SandboxTlsServerConfig,
     ) -> io::Result<rustls::ServerConfig> {
-        openshell_crypto::tls::ensure_default_provider();
         let certificate_bytes = std::fs::read(&tls.certificate_chain_path)?;
         let certificates = rustls_pemfile::certs(&mut certificate_bytes.as_slice())
             .collect::<Result<Vec<_>, _>>()?;
@@ -4114,6 +4113,8 @@ mod linux {
                 "boundary TLS certificate chain contains no certificates",
             ));
         }
+        openshell_crypto::tls::check_gateway_identity(&certificates, None)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let private_key_bytes = std::fs::read(&tls.private_key_path)?;
         let private_key = rustls_pemfile::private_key(&mut private_key_bytes.as_slice())?
             .ok_or_else(|| {
@@ -4122,12 +4123,17 @@ mod linux {
                     "boundary TLS private-key file contains no private key",
                 )
             })?;
-        let mut config = openshell_crypto::tls::server_builder_with_protocol_versions(&[
-            &rustls::version::TLS13,
-        ])
-        .with_no_client_auth()
-        .with_single_cert(certificates, private_key)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let provider = openshell_crypto::tls::gateway_provider()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .and_then(|builder| {
+                builder
+                    .with_no_client_auth()
+                    .with_single_cert(certificates, private_key)
+            })
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        config.send_tls13_tickets = 0;
         config.alpn_protocols = vec![b"h2".to_vec()];
         for path in [&tls.certificate_chain_path, &tls.private_key_path] {
             std::fs::remove_file(path)?;
@@ -4349,7 +4355,7 @@ mod linux {
         };
         use openshell_sandbox_backend::proto::{exchange_frame::Payload, mediate_frame};
         use openshell_sandbox_backend::protobuf::WireMessage as _;
-        use rcgen::PKCS_ED25519;
+        use rcgen::PKCS_ML_DSA_87;
 
         struct FailedWaitProcess;
 
@@ -4526,7 +4532,7 @@ mod linux {
         }
 
         fn test_verification_key() -> GatewayVerificationKey {
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
+            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ML_DSA_87)
                 .expect("generate gateway key");
             GatewayVerificationKey {
                 key_id: "test-key".to_string(),
@@ -4535,13 +4541,13 @@ mod linux {
         }
 
         fn test_auth_material(sandbox_id: &str) -> (GatewayVerificationKey, String) {
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
+            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ML_DSA_87)
                 .expect("generate gateway key");
             let verification_key = GatewayVerificationKey {
                 key_id: "test-key".to_string(),
                 public_key_pem: key.public_key_pem(),
             };
-            let issuer = SessionJwtIssuer::from_ed25519_pem(
+            let issuer = SessionJwtIssuer::from_ml_dsa_87_pem(
                 key.serialize_pem().unwrap().as_bytes(),
                 "test-key",
                 "test-gateway",
@@ -6359,6 +6365,26 @@ mod linux {
         }
 
         #[test]
+        fn boundary_listener_rejects_a_classical_identity() {
+            let directory = tempfile::tempdir().unwrap();
+            let (server_tls, _) = stage_test_tls(directory.path(), "classical");
+            let classical =
+                openshell_crypto::pki::generate_simple_self_signed(vec!["sandbox.test".into()])
+                    .unwrap();
+            std::fs::write(&server_tls.certificate_chain_path, classical.cert.pem()).unwrap();
+            std::fs::write(
+                &server_tls.private_key_path,
+                classical.key_pair.serialize_pem().unwrap(),
+            )
+            .unwrap();
+            let result = ControlListener::bind(&BoundaryListenerConfig::TlsTcp {
+                address: "127.0.0.1:0".parse().unwrap(),
+                tls: server_tls,
+            });
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+        }
+
+        #[test]
         fn tls_listener_preserves_session_when_control_switches_to_async_streaming() {
             let directory = tempfile::tempdir().expect("temporary directory");
             let (server_tls, client_tls) = stage_test_tls(directory.path(), "stream");
@@ -6415,6 +6441,21 @@ mod linux {
                     .connect(server_name, stream)
                     .await
                     .expect("verify TLS listener");
+                let connection = stream.get_ref().1;
+                assert_eq!(
+                    connection.protocol_version(),
+                    Some(rustls::ProtocolVersion::TLSv1_3)
+                );
+                assert_eq!(
+                    connection.negotiated_key_exchange_group().unwrap().name(),
+                    rustls::NamedGroup::X25519MLKEM768
+                );
+                assert_eq!(
+                    connection.negotiated_cipher_suite().unwrap().suite(),
+                    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                );
+                let peer = &connection.peer_certificates().unwrap()[0];
+                openshell_crypto::tls::check_gateway_certificate(peer).unwrap();
                 stream.write_all(b"sync").await.expect("write first phase");
                 let mut first_ack = [0_u8; 4];
                 stream

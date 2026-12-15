@@ -4,7 +4,7 @@
 //! Gateway-minted JWT signing-key generation.
 //!
 //! The gateway mints per-sandbox identity tokens (see PR 2 of the
-//! per-sandbox identity series, issue #1354) signed with an Ed25519
+//! per-sandbox identity series, issue #1354) signed with an ML-DSA-87
 //! keypair generated once at gateway init and persisted alongside the
 //! existing PKI bundle. The signing key never leaves the gateway; the
 //! public key plus a stable `kid` are consumed by the gateway's own
@@ -19,9 +19,9 @@ use miette::{IntoDiagnostic, Result, WrapErr};
 /// any other replica). The `kid` is published in every minted JWT's
 /// header so the validator can pick the right key after a future rotation.
 pub struct JwtKeyMaterial {
-    /// PKCS#8 PEM-encoded Ed25519 private key.
+    /// PKCS#8 PEM-encoded ML-DSA-87 private key.
     pub signing_key_pem: String,
-    /// `SubjectPublicKeyInfo` PEM-encoded Ed25519 public key.
+    /// `SubjectPublicKeyInfo` PEM-encoded ML-DSA-87 public key.
     pub public_key_pem: String,
     /// Stable identifier derived from the public key (SHA-256 hex prefix).
     /// Embedded in every minted JWT's `kid` header so future rotation can
@@ -30,16 +30,13 @@ pub struct JwtKeyMaterial {
     pub kid: String,
 }
 
-/// Generate a fresh Ed25519 JWT signing key.
+/// Generate a fresh ML-DSA-87 JWT signing key.
 ///
-/// Output PEM is in the formats `jsonwebtoken` consumes via
-/// `EncodingKey::from_ed_pem` (signing) and `DecodingKey::from_ed_pem`
-/// (validation), so the gateway can round-trip its own tokens with no
-/// further conversion.
+/// The private key is PKCS#8 and the public key is SubjectPublicKeyInfo.
 pub fn generate_jwt_key() -> Result<JwtKeyMaterial> {
-    let keypair = openshell_crypto::pki::generate_jwt_keypair()
+    let keypair = openshell_crypto::pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87)
         .into_diagnostic()
-        .wrap_err("failed to generate Ed25519 JWT signing key")?;
+        .wrap_err("failed to generate ML-DSA-87 JWT signing key")?;
     let signing_key_pem = keypair.serialize_pem().into_diagnostic()?;
     let public_key_pem = keypair.public_key_pem();
     let kid = kid_from_public_key_der(&keypair.public_key_der())?;

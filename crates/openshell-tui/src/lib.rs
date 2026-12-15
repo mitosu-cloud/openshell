@@ -575,7 +575,11 @@ async fn handle_gateway_switch(app: &mut App, tx: mpsc::UnboundedSender<Event>) 
 /// Checks gateway metadata for the auth mode and loads the appropriate
 /// credentials (mTLS certs or OIDC bearer token).
 async fn connect_to_gateway(name: &str, endpoint: &str) -> Result<(Channel, EdgeAuthInterceptor)> {
-    let meta = openshell_bootstrap::get_gateway_metadata(name);
+    let meta = if openshell_bootstrap::gateway_metadata_source(name)?.is_some() {
+        Some(openshell_bootstrap::load_gateway_metadata(name)?)
+    } else {
+        None
+    };
 
     if meta.as_ref().and_then(|m| m.auth_mode.as_deref()) == Some("oidc") {
         let bundle = openshell_bootstrap::oidc_token::load_oidc_token(name).ok_or_else(|| {
@@ -594,7 +598,11 @@ async fn connect_to_gateway(name: &str, endpoint: &str) -> Result<(Channel, Edge
         let channel = build_oidc_channel(name, endpoint).await?;
         Ok((channel, interceptor))
     } else {
-        let channel = build_mtls_channel(name, endpoint).await?;
+        let managed = meta
+            .as_ref()
+            .and_then(|registration| registration.auth_mode.as_deref())
+            == Some(openshell_bootstrap::MANAGED_MTLS);
+        let channel = build_mtls_channel(name, endpoint, managed).await?;
         Ok((channel, EdgeAuthInterceptor::noop()))
     }
 }
@@ -639,7 +647,7 @@ async fn build_oidc_channel(name: &str, endpoint: &str) -> Result<Channel> {
 }
 
 /// Build a gRPC channel using mTLS client certificates.
-async fn build_mtls_channel(name: &str, endpoint: &str) -> Result<Channel> {
+async fn build_mtls_channel(name: &str, endpoint: &str, managed: bool) -> Result<Channel> {
     let mtls_dir = gateway_mtls_dir(name)
         .ok_or_else(|| miette::miette!("cannot determine config directory for gateway {name}"))?;
 
@@ -653,6 +661,15 @@ async fn build_mtls_channel(name: &str, endpoint: &str) -> Result<Channel> {
         .into_diagnostic()
         .map_err(|_| miette::miette!("missing client key for gateway {name}"))?;
 
+    if managed {
+        return openshell_core::gateway_transport::connect_tls(
+            endpoint,
+            None,
+            &ca,
+            Some((&cert, &key)),
+        )
+        .await;
+    }
     let tls_config = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(ca))
         .identity(Identity::from_pem(cert, key));
@@ -970,10 +987,13 @@ async fn handle_shell_connect(
             }
         }
     };
-    if let Err(err) = validate_ssh_session_response(&session) {
-        app.status_text = format!("gateway returned invalid SSH session response: {err}");
-        return Ok(());
-    }
+    let host_pin = match validate_ssh_session_response(&session) {
+        Ok(pin) => pin,
+        Err(err) => {
+            app.status_text = format!("gateway returned invalid SSH session response: {err}");
+            return Ok(());
+        }
+    };
 
     // Step 3: Resolve gateway address (handle loopback override).
     #[allow(clippy::cast_possible_truncation)]
@@ -999,13 +1019,13 @@ async fn handle_shell_connect(
         &gateway_url,
         &sandbox_name,
         &workspace,
-        &session.token,
         &app.gateway_name,
     );
     // Step 5: Build the SSH command.
     let mut command = std::process::Command::new("ssh");
     command
-        .args(sandbox_ssh_args(&proxy_command, "ERROR"))
+        .env(SSH_PROXY_TOKEN_ENV, &session.token)
+        .args(sandbox_ssh_args(&proxy_command, "ERROR", &host_pin))
         .arg("-tt")
         .arg("-o")
         .arg("RequestTTY=force")
@@ -1101,10 +1121,13 @@ async fn handle_exec_command(
             }
         }
     };
-    if let Err(err) = validate_ssh_session_response(&session) {
-        app.status_text = format!("exec: gateway returned invalid SSH session response: {err}");
-        return Ok(());
-    }
+    let host_pin = match validate_ssh_session_response(&session) {
+        Ok(pin) => pin,
+        Err(err) => {
+            app.status_text = format!("exec: gateway returned invalid SSH session response: {err}");
+            return Ok(());
+        }
+    };
 
     // Step 2: Resolve gateway and build ProxyCommand (same as handle_shell_connect).
     #[allow(clippy::cast_possible_truncation)]
@@ -1129,7 +1152,6 @@ async fn handle_exec_command(
         &gateway_url,
         sandbox_name,
         workspace,
-        &session.token,
         &app.gateway_name,
     );
 
@@ -1138,7 +1160,8 @@ async fn handle_exec_command(
     // remote shell parses it correctly.
     let command_str = build_exec_command(command);
     let mut ssh = std::process::Command::new("ssh");
-    ssh.args(sandbox_ssh_args(&proxy_command, "ERROR"))
+    ssh.env(SSH_PROXY_TOKEN_ENV, &session.token)
+        .args(sandbox_ssh_args(&proxy_command, "ERROR", &host_pin))
         .arg("-tt")
         .arg("-o")
         .arg("RequestTTY=force")
@@ -1199,8 +1222,8 @@ async fn handle_exec_command(
 
 // SSH utility functions are shared via openshell_core::forward.
 use openshell_core::forward::{
-    build_proxy_command, format_gateway_url, resolve_ssh_gateway, sandbox_ssh_args, shell_escape,
-    validate_ssh_session_response,
+    SSH_PROXY_TOKEN_ENV, build_proxy_command, format_gateway_url, resolve_ssh_gateway,
+    sandbox_ssh_args, shell_escape, validate_ssh_session_response,
 };
 
 fn build_exec_command(command: &[String]) -> String {
@@ -1557,12 +1580,15 @@ async fn start_port_forwards(
             }
         }
     };
-    if let Err(err) = validate_ssh_session_response(&session) {
-        warnings.push(format!(
-            "gateway returned invalid SSH session response for forwards: {err}"
-        ));
-        return warnings;
-    }
+    let host_pin = match validate_ssh_session_response(&session) {
+        Ok(pin) => pin,
+        Err(err) => {
+            warnings.push(format!(
+                "gateway returned invalid SSH session response for forwards: {err}"
+            ));
+            return warnings;
+        }
+    };
 
     // Resolve gateway address.
     #[allow(clippy::cast_possible_truncation)]
@@ -1588,7 +1614,6 @@ async fn start_port_forwards(
         &gateway_url,
         sandbox_name,
         workspace,
-        &session.token,
         gateway_name,
     );
 
@@ -1600,7 +1625,8 @@ async fn start_port_forwards(
 
         let mut command = std::process::Command::new("ssh");
         command
-            .args(sandbox_ssh_args(&proxy_command, "ERROR"))
+            .env(SSH_PROXY_TOKEN_ENV, &session.token)
+            .args(sandbox_ssh_args(&proxy_command, "ERROR", &host_pin))
             .arg("-o")
             .arg("ConnectTimeout=15")
             .arg("-N")

@@ -23,6 +23,10 @@ tokio-stream = { workspace = true }
 tonic = { workspace = true, features = ["channel", "server", "tls-native-roots"] }
 
 [dev-dependencies]
+openshell-crypto = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 openshell-supervisor-middleware-builtins = { path = "../openshell-supervisor-middleware-builtins" }
 tokio-stream = { workspace = true, features = ["net"] }
 

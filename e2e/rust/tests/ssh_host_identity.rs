@@ -36,21 +36,13 @@ async fn fingerprint(name: &str) -> String {
     fingerprint
 }
 
-async fn pinned_ssh(config: &Path, known_hosts: &Path, name: &str, first: bool) {
+async fn pinned_ssh(config: &Path, name: &str, accepted: bool) {
     let output = tokio::time::timeout(
         Duration::from_secs(30),
         tokio::process::Command::new("ssh")
             .kill_on_drop(true)
             .arg("-F")
             .arg(config)
-            .arg("-o")
-            .arg(if first {
-                "StrictHostKeyChecking=accept-new"
-            } else {
-                "StrictHostKeyChecking=yes"
-            })
-            .arg("-o")
-            .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
             .arg("-o")
             .arg("BatchMode=yes")
             .arg(format!("openshell-{name}.default"))
@@ -60,6 +52,11 @@ async fn pinned_ssh(config: &Path, known_hosts: &Path, name: &str, first: bool) 
     .await
     .unwrap()
     .unwrap();
+    if !accepted {
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Host key verification failed"));
+        return;
+    }
     assert!(
         output.status.success(),
         "pinned SSH failed: {}",
@@ -75,23 +72,11 @@ async fn ssh_host_identity_survives_restarts_and_changes_after_recreation() {
     let original = fingerprint(&name).await;
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("ssh_config");
-    let known_hosts = directory.path().join("known_hosts");
     let (output, code) = run_cli(&["sandbox", "ssh-config", &name]).await;
     assert_eq!(code, 0, "SSH config failed: {output}");
+    assert!(output.contains(&original));
     std::fs::write(&config, output).unwrap();
-    pinned_ssh(&config, &known_hosts, &name, true).await;
-    let key = tokio::process::Command::new("ssh-keygen")
-        .args(["-l", "-E", "sha256", "-f"])
-        .arg(&known_hosts)
-        .output()
-        .await
-        .unwrap();
-    assert!(key.status.success());
-    assert!(
-        String::from_utf8_lossy(&key.stdout)
-            .split_whitespace()
-            .any(|word| word == original)
-    );
+    pinned_ssh(&config, &name, true).await;
     sandbox
         .exec(&["sh", "-c", "test ! -r /.openshell/supervisor/auth.json"])
         .await
@@ -109,7 +94,7 @@ async fn ssh_host_identity_survives_restarts_and_changes_after_recreation() {
         .await
         .unwrap();
     assert_eq!(fingerprint(&name).await, original);
-    pinned_ssh(&config, &known_hosts, &name, false).await;
+    pinned_ssh(&config, &name, true).await;
 
     if let Some(gateway) = ManagedGateway::from_env().unwrap() {
         gateway.stop().unwrap();
@@ -127,7 +112,7 @@ async fn ssh_host_identity_survives_restarts_and_changes_after_recreation() {
         .await
         .unwrap();
         assert_eq!(fingerprint(&name).await, original);
-        pinned_ssh(&config, &known_hosts, &name, false).await;
+        pinned_ssh(&config, &name, true).await;
     } else {
         eprintln!("Skipping gateway restart check: this run uses an existing gateway");
     }
@@ -151,6 +136,13 @@ async fn ssh_host_identity_survives_restarts_and_changes_after_recreation() {
     .expect("original sandbox was not fully deleted before name reuse");
     sandbox.cleanup().await;
     let mut replacement = SandboxGuard::create(&["--name", &name]).await.unwrap();
-    assert_ne!(fingerprint(&name).await, original);
+    let next = fingerprint(&name).await;
+    assert_ne!(next, original);
+    pinned_ssh(&config, &name, false).await;
+    let (output, code) = run_cli(&["sandbox", "ssh-config", &name]).await;
+    assert_eq!(code, 0, "SSH config failed: {output}");
+    assert!(output.contains(&next));
+    std::fs::write(&config, output).unwrap();
+    pinned_ssh(&config, &name, true).await;
     replacement.cleanup().await;
 }
