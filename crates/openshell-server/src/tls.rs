@@ -379,10 +379,6 @@ fn build_server_config(files: &TlsConfig) -> Result<Arc<ServerConfig>> {
         {
             return Err(Error::tls("gateway TLS requires an ML-DSA-87 listener key"));
         }
-        for cert in &certs {
-            openshell_crypto::tls::check_gateway_certificate(cert)
-                .map_err(|e| Error::tls(e.to_string()))?;
-        }
         openshell_crypto::tls::gateway_provider().map_err(|e| Error::tls(e.to_string()))?
     } else {
         openshell_crypto::tls::configuration_provider()
@@ -404,7 +400,7 @@ fn build_server_config(files: &TlsConfig) -> Result<Arc<ServerConfig>> {
         external_server_names,
     )?;
 
-    let builder = if let Some(ca_path) = client_ca_path {
+    let client_roots = if let Some(ca_path) = client_ca_path {
         let ca_certs = load_certs(ca_path)?;
         let mut root_store = rustls::RootCertStore::empty();
         for cert in ca_certs {
@@ -417,8 +413,17 @@ fn build_server_config(files: &TlsConfig) -> Result<Arc<ServerConfig>> {
                 .map_err(|e| Error::tls(format!("failed to add CA certificate: {e}")))?;
         }
 
-        let verifier_builder =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider);
+        Some(Arc::new(root_store))
+    } else {
+        None
+    };
+    if files.require_post_quantum {
+        openshell_crypto::tls::check_gateway_identity(&certs, client_roots.as_deref())
+            .map_err(|e| Error::tls(e.to_string()))?;
+    }
+
+    let builder = if let Some(roots) = client_roots {
+        let verifier_builder = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider);
         let verifier = if files.require_client_auth {
             verifier_builder
         } else {
@@ -428,7 +433,7 @@ fn build_server_config(files: &TlsConfig) -> Result<Arc<ServerConfig>> {
         .map_err(|e| Error::tls(format!("failed to build client verifier: {e}")))?;
 
         let verifier = if files.require_post_quantum {
-            openshell_crypto::tls::with_gateway_client_chain(verifier)
+            openshell_crypto::tls::with_gateway_client_chain(verifier, roots)
         } else {
             verifier
         };
@@ -573,8 +578,19 @@ mod tests {
         std::fs::write(&files.key_path, &bundle.server_key_pem).unwrap();
         let ca_path = files.client_ca_path.as_ref().unwrap();
         std::fs::write(ca_path, &bundle.ca_cert_pem).unwrap();
+        let authority = load_certs(ca_path).unwrap().remove(0);
         let mut roots = rustls::RootCertStore::empty();
-        roots.add(load_certs(ca_path).unwrap().remove(0)).unwrap();
+        roots.add(authority.clone()).unwrap();
+        let authority_signing_key = KeyPair::from_pem(&bundle.ca_key_pem).unwrap();
+        let issuer =
+            openshell_crypto::pki::issuer_from_der(&authority, authority_signing_key).unwrap();
+        let mut reused = CertificateParams::default();
+        reused.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let reused =
+            openshell_crypto::pki::signed_by_issuer(reused, issuer.key(), &issuer).unwrap();
+        let authority_key: PrivateKeyDer<'static> =
+            rustls::pki_types::PrivatePkcs8KeyDer::from(issuer.key().serialize_der().unwrap())
+                .into();
         let pair_path = directory.path().join("client-cert");
         let key_path = directory.path().join("client-key");
         std::fs::write(&pair_path, &bundle.client_cert_pem).unwrap();
@@ -587,13 +603,26 @@ mod tests {
         for required in [true, false] {
             files.require_client_auth = required;
             let acceptor = tokio_rustls::TlsAcceptor::from(build_server_config(&files).unwrap());
-            for (chain, authenticated) in [
-                (Some(vec![leaf.clone()]), true),
+            for (name, identity, authenticated) in [
                 (
-                    Some(vec![leaf.clone(), classical.cert.der().clone()]),
+                    "separate key",
+                    Some((vec![leaf.clone()], key.clone_key())),
+                    true,
+                ),
+                (
+                    "classical chain certificate",
+                    Some((
+                        vec![leaf.clone(), classical.cert.der().clone()],
+                        key.clone_key(),
+                    )),
                     false,
                 ),
-                (None, !required),
+                (
+                    "omitted authority key",
+                    Some((vec![reused.der().clone()], authority_key.clone_key())),
+                    false,
+                ),
+                ("no certificate", None, !required),
             ] {
                 let builder = rustls::ClientConfig::builder_with_provider(
                     openshell_crypto::tls::gateway_provider().unwrap(),
@@ -601,11 +630,9 @@ mod tests {
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .with_root_certificates(roots.clone());
-                let mixed = chain.as_ref().is_some_and(|chain| chain.len() > 1);
-                let config = match chain {
-                    Some(chain) => builder
-                        .with_client_auth_cert(chain, key.clone_key())
-                        .unwrap(),
+                let invalid_identity = identity.is_some() && !authenticated;
+                let config = match identity {
+                    Some((chain, key)) => builder.with_client_auth_cert(chain, key).unwrap(),
                     None => builder.with_no_client_auth(),
                 };
                 let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
@@ -621,14 +648,14 @@ mod tests {
                 assert_eq!(
                     server.is_ok(),
                     authenticated,
-                    "required={required}, mixed={mixed}"
+                    "required={required}, identity={name}"
                 );
                 if authenticated {
                     assert!(client.is_ok());
                 }
-                if mixed {
+                if invalid_identity {
                     let Err(error) = server else {
-                        panic!("managed gateway accepted a mixed client chain")
+                        panic!("managed gateway accepted an invalid client identity")
                     };
                     assert!(matches!(
                         error.get_ref().and_then(|inner| inner.downcast_ref()),

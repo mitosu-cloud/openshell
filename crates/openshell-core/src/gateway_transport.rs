@@ -5,7 +5,7 @@
 use hyper_util::rt::TokioIo;
 use miette::{IntoDiagnostic, Result, WrapErr};
 use openshell_crypto::tls::{
-    check_gateway_ca, check_gateway_certificate, gateway_provider, with_gateway_server_roots,
+    check_gateway_ca, check_gateway_identity, gateway_provider, with_gateway_server_roots,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use std::{io, net::IpAddr, path::Path, sync::Arc, time::Duration};
@@ -23,16 +23,10 @@ fn transport(endpoint: Endpoint) -> Endpoint {
         .http2_adaptive_window(true)
 }
 
-fn certificates(
-    pem: &[u8],
-    check: fn(&[u8]) -> Result<(), rustls::Error>,
-) -> Result<Vec<CertificateDer<'static>>> {
-    let mut certificates = Vec::new();
-    for der in CertificateDer::pem_slice_iter(pem) {
-        let der = der.into_diagnostic()?;
-        check(&der).into_diagnostic()?;
-        certificates.push(der);
-    }
+fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    let certificates = CertificateDer::pem_slice_iter(pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .into_diagnostic()?;
     if certificates.is_empty() {
         return Err(miette::miette!("missing ML-DSA-87 gateway certificate"));
     }
@@ -45,7 +39,8 @@ pub fn client_config(
     client_identity: Option<(&[u8], &[u8])>,
 ) -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
-    for cert in certificates(ca_pem, check_gateway_ca)? {
+    for cert in certificates(ca_pem)? {
+        check_gateway_ca(&cert).into_diagnostic()?;
         roots.add(cert).into_diagnostic()?;
     }
     config_with_roots(roots, client_identity)
@@ -55,17 +50,24 @@ fn config_with_roots(
     roots: rustls::RootCertStore,
     client_identity: Option<(&[u8], &[u8])>,
 ) -> Result<rustls::ClientConfig> {
+    let identity = if let Some((cert_pem, key_pem)) = client_identity {
+        let chain = certificates(cert_pem)?;
+        check_gateway_identity(&chain, Some(&roots)).into_diagnostic()?;
+        Some((
+            chain,
+            PrivateKeyDer::from_pem_slice(key_pem).into_diagnostic()?,
+        ))
+    } else {
+        None
+    };
     let builder =
         rustls::ClientConfig::builder_with_provider(gateway_provider().into_diagnostic()?)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .into_diagnostic()?;
     let builder = with_gateway_server_roots(builder, roots).into_diagnostic()?;
-    let mut config = if let Some((cert_pem, key_pem)) = client_identity {
+    let mut config = if let Some((chain, key)) = identity {
         builder
-            .with_client_auth_cert(
-                certificates(cert_pem, check_gateway_certificate)?,
-                PrivateKeyDer::from_pem_slice(key_pem).into_diagnostic()?,
-            )
+            .with_client_auth_cert(chain, key)
             .into_diagnostic()?
     } else {
         builder.with_no_client_auth()
@@ -305,6 +307,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_gateway_server_keys_are_distinct_from_pinned_authorities() {
+        let authority_key = pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let authority = pki::self_signed(params.clone(), &authority_key).unwrap();
+        let rotation_key = pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "rotation");
+        let rotation = pki::self_signed(params, &rotation_key).unwrap();
+        let serving_key = pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        let authorities = authority.pem() + &rotation.pem();
+        let connector = TlsConnector::from(Arc::new(
+            client_config(authorities.as_bytes(), None).unwrap(),
+        ));
+        for (key, accepted) in [
+            (&serving_key, true),
+            (&authority_key, false),
+            (&rotation_key, false),
+        ] {
+            let params = rcgen::CertificateParams::new(vec!["gateway.test".into()]).unwrap();
+            let leaf = pki::signed_by(params, key, &authority, &authority_key).unwrap();
+            let server = rustls::ServerConfig::builder_with_provider(gateway_provider().unwrap())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![leaf.der().clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der().unwrap())
+                        .into(),
+                )
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let (client, server) = tokio::io::duplex(32 * 1024);
+            let (client, server) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    connector.connect(ServerName::try_from("gateway.test").unwrap(), client),
+                    acceptor.accept(server),
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(client.is_ok(), accepted);
+            assert_eq!(server.is_ok(), accepted);
+        }
+    }
+
+    #[tokio::test]
     async fn supervisor_authenticates_the_gateway_before_sending_rpc_data() {
         let ca_key = pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).unwrap();
         let mut ca_params = rcgen::CertificateParams::default();
@@ -461,6 +511,6 @@ mod tests {
         assert!(!local_endpoint("http://gateway.test"));
         assert!(!local_endpoint("unix:relative.sock"));
         let classic = pki::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        assert!(certificates(classic.cert.pem().as_bytes(), check_gateway_certificate).is_err());
+        assert!(check_gateway_identity(std::slice::from_ref(classic.cert.der()), None).is_err());
     }
 }

@@ -21,6 +21,7 @@ check_case() {
 
 check_case openshell-core gateway_transport::tests::supervisor_authenticates_the_gateway_before_sending_rpc_data
 check_case openshell-core gateway_transport::tests::managed_client_authenticates_each_connection_even_when_tickets_are_offered
+check_case openshell-core gateway_transport::tests::managed_gateway_server_keys_are_distinct_from_pinned_authorities
 check_case openshell-sandbox-backend runtime::tests::boundary_tls_rejects_a_classical_trust_anchor
 check_case openshell-sandbox boundary_server::linux::tests::boundary_listener_rejects_a_classical_identity
 check_case openshell-sandbox boundary_server::linux::tests::tls_listener_preserves_session_when_control_switches_to_async_streaming

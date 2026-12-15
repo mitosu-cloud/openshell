@@ -14,6 +14,7 @@ use rustls::{
     RootCertStore, SignatureScheme, WantsVerifier,
 };
 use std::sync::Arc;
+use x509_parser::asn1_rs::{Any, FromDer};
 
 /// Construct the application's TLS provider without changing the process default.
 #[must_use]
@@ -95,38 +96,74 @@ pub fn with_gateway_server_roots(
     builder: ConfigBuilder<ClientConfig, WantsVerifier>,
     roots: RootCertStore,
 ) -> Result<ConfigBuilder<ClientConfig, WantsClientCert>, VerifierBuilderError> {
+    let roots = Arc::new(roots);
     let verifier = WebPkiServerVerifier::builder_with_provider(
-        Arc::new(roots),
+        roots.clone(),
         builder.crypto_provider().clone(),
     )
     .build()?;
     Ok(builder
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(GatewayServerVerifier(verifier))))
+        .with_custom_certificate_verifier(Arc::new(GatewayServerVerifier { verifier, roots })))
 }
 
-/// Add the managed certificate profile to a client verifier.
+/// Check the managed certificate profile and client authority keys.
 #[must_use]
 pub fn with_gateway_client_chain(
     verifier: Arc<dyn ClientCertVerifier>,
+    roots: Arc<RootCertStore>,
 ) -> Arc<dyn ClientCertVerifier> {
-    Arc::new(GatewayClientVerifier(verifier))
+    Arc::new(GatewayClientVerifier { verifier, roots })
+}
+
+/// Validate a locally configured gateway or sandbox identity before using its key.
+pub fn check_gateway_identity(
+    certificates: &[CertificateDer<'_>],
+    roots: Option<&RootCertStore>,
+) -> Result<(), Error> {
+    let (leaf, intermediates) = certificates
+        .split_first()
+        .ok_or_else(invalid_gateway_identity)?;
+    verify_gateway_chain(leaf, intermediates, roots)
+}
+
+fn invalid_gateway_identity() -> Error {
+    Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
 }
 
 fn verify_gateway_chain(
     leaf: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
+    roots: Option<&RootCertStore>,
 ) -> Result<(), Error> {
-    for certificate in std::iter::once(leaf).chain(intermediates) {
-        check_gateway_certificate(certificate).map_err(|_| {
-            Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
-        })?;
+    let leaf = managed_certificate(leaf).map_err(|_| invalid_gateway_identity())?;
+    let public_key = leaf.public_key().raw;
+    if leaf.is_ca() {
+        return Err(invalid_gateway_identity());
+    }
+    for certificate in intermediates {
+        let issuer = managed_certificate(certificate).map_err(|_| invalid_gateway_identity())?;
+        if issuer.public_key().raw == public_key {
+            return Err(invalid_gateway_identity());
+        }
+    }
+    // Rustls stores the DER sequence contents for each trust anchor's public key.
+    let (_, leaf_key) = Any::from_der(public_key).map_err(|_| invalid_gateway_identity())?;
+    if roots
+        .into_iter()
+        .flat_map(|store| &store.roots)
+        .any(|root| root.subject_public_key_info.as_ref() == leaf_key.data)
+    {
+        return Err(invalid_gateway_identity());
     }
     Ok(())
 }
 
 #[derive(Debug)]
-struct GatewayServerVerifier(Arc<WebPkiServerVerifier>);
+struct GatewayServerVerifier {
+    verifier: Arc<WebPkiServerVerifier>,
+    roots: Arc<RootCertStore>,
+}
 
 impl ServerCertVerifier for GatewayServerVerifier {
     fn verify_server_cert(
@@ -137,8 +174,8 @@ impl ServerCertVerifier for GatewayServerVerifier {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        verify_gateway_chain(leaf, intermediates)?;
-        self.0
+        verify_gateway_chain(leaf, intermediates, Some(&self.roots))?;
+        self.verifier
             .verify_server_cert(leaf, intermediates, name, ocsp, now)
     }
 
@@ -148,7 +185,7 @@ impl ServerCertVerifier for GatewayServerVerifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.0
+        self.verifier
             .verify_tls12_signature(message, certificate, signature)
     }
 
@@ -158,29 +195,32 @@ impl ServerCertVerifier for GatewayServerVerifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.0
+        self.verifier
             .verify_tls13_signature(message, certificate, signature)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.supported_verify_schemes()
+        self.verifier.supported_verify_schemes()
     }
 }
 
 #[derive(Debug)]
-struct GatewayClientVerifier(Arc<dyn ClientCertVerifier>);
+struct GatewayClientVerifier {
+    verifier: Arc<dyn ClientCertVerifier>,
+    roots: Arc<RootCertStore>,
+}
 
 impl ClientCertVerifier for GatewayClientVerifier {
     fn offer_client_auth(&self) -> bool {
-        self.0.offer_client_auth()
+        self.verifier.offer_client_auth()
     }
 
     fn client_auth_mandatory(&self) -> bool {
-        self.0.client_auth_mandatory()
+        self.verifier.client_auth_mandatory()
     }
 
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        self.0.root_hint_subjects()
+        self.verifier.root_hint_subjects()
     }
 
     fn verify_client_cert(
@@ -189,8 +229,8 @@ impl ClientCertVerifier for GatewayClientVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        verify_gateway_chain(leaf, intermediates)?;
-        self.0.verify_client_cert(leaf, intermediates, now)
+        verify_gateway_chain(leaf, intermediates, Some(&self.roots))?;
+        self.verifier.verify_client_cert(leaf, intermediates, now)
     }
 
     fn verify_tls12_signature(
@@ -199,7 +239,7 @@ impl ClientCertVerifier for GatewayClientVerifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.0
+        self.verifier
             .verify_tls12_signature(message, certificate, signature)
     }
 
@@ -209,12 +249,12 @@ impl ClientCertVerifier for GatewayClientVerifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.0
+        self.verifier
             .verify_tls13_signature(message, certificate, signature)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.supported_verify_schemes()
+        self.verifier.supported_verify_schemes()
     }
 }
 

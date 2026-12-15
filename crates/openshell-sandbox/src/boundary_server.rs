@@ -4113,10 +4113,8 @@ mod linux {
                 "boundary TLS certificate chain contains no certificates",
             ));
         }
-        for certificate in &certificates {
-            openshell_crypto::tls::check_gateway_certificate(certificate)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        }
+        openshell_crypto::tls::check_gateway_identity(&certificates, None)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let private_key_bytes = std::fs::read(&tls.private_key_path)?;
         let private_key = rustls_pemfile::private_key(&mut private_key_bytes.as_slice())?
             .ok_or_else(|| {
