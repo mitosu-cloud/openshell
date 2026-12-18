@@ -32,7 +32,7 @@ jobs:
           - arch: arm64
             platform: linux/arm64
             runner: linux-arm64-cpu8
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,7 +87,7 @@ jobs:
   merge-ci-image:
     name: Merge manifest
     needs: build-ci-image
-    runs-on: linux-amd64-cpu8
+    runs-on: [self-hosted, isolated-public-ci, linux-amd64-cpu8]
     timeout-minutes: 10
     steps:
       - name: Log in to GitHub Container Registry

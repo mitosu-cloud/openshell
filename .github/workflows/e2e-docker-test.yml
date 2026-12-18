@@ -39,7 +39,7 @@ permissions:
 jobs:
   e2e:
     name: E2E (${{ matrix.suite }})
-    runs-on: ${{ inputs.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ inputs.runner }}"]
     timeout-minutes: 30
     strategy:
       fail-fast: false

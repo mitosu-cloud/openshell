@@ -22,7 +22,7 @@ env:
 jobs:
   pr_metadata:
     name: Resolve PR metadata
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     permissions:
       contents: read
       pull-requests: read
@@ -49,12 +49,12 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runner: windows-2025
+            runner: windows-2025-x64
             rust_target: x86_64-pc-windows-msvc
           - arch: arm64
-            runner: windows-11-arm
+            runner: windows-11-arm64
             rust_target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     env:
       READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
       SCCACHE_GHA_ENABLED: "true"
@@ -73,7 +73,7 @@ jobs:
         # rust-cache hashes every installed toolchain, including unused runner defaults.
         run: '"RUSTUP_HOME=$env:RUNNER_TEMP/openshell-rustup" >> $env:GITHUB_ENV'
       - name: Install Rust toolchain
-        # GitHub-hosted runners include rustup. With no toolchain argument,
+        # The Windows worker image must include rustup. With no toolchain argument,
         # rustup installs the checked-in rust-toolchain.toml configuration:
         # https://github.com/dtolnay/rust-toolchain/issues/133#issuecomment-2610825530
         run: |
@@ -115,12 +115,12 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runner: windows-2025
+            runner: windows-2025-x64
             rust_target: x86_64-pc-windows-msvc
           - arch: arm64
-            runner: windows-11-arm
+            runner: windows-11-arm64
             rust_target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     env:
       READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
       SCCACHE_GHA_ENABLED: "true"
@@ -173,12 +173,12 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runner: windows-2025
+            runner: windows-2025-x64
             rust_target: x86_64-pc-windows-msvc
           - arch: arm64
-            runner: windows-11-arm
+            runner: windows-11-arm64
             rust_target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     env:
       READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
       SCCACHE_GHA_ENABLED: "true"

@@ -111,7 +111,7 @@ defaults:
 
 jobs:
   sync:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 20
     steps:
       - name: Checkout automation

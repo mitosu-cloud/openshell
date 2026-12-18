@@ -15,7 +15,7 @@ concurrency:
 jobs:
   pr_metadata:
     name: Resolve PR metadata
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     permissions:
       contents: read
       pull-requests: read
@@ -74,7 +74,7 @@ jobs:
     if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_any_e2e == 'true'
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 5
     outputs:
       cargo: ${{ steps.version.outputs.cargo }}
@@ -124,7 +124,7 @@ jobs:
             runner: linux-amd64-cpu8
           - triple: aarch64-unknown-linux-gnu
             runner: linux-arm64-cpu8
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,7 +165,7 @@ jobs:
             binary: openshell-driver-kubernetes
             triple: x86_64-unknown-linux-gnu
             runner: linux-amd64-cpu8
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -503,7 +503,7 @@ jobs:
       - kubernetes-workspace-managed-e2e
       - kubernetes-workspace-operator-e2e
     if: always() && needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -516,7 +516,7 @@ jobs:
     name: GPU E2E result
     needs: [pr_metadata, gpu-e2e]
     if: always() && needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_gpu_e2e == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -529,7 +529,7 @@ jobs:
     name: Kubernetes HA E2E result
     needs: [pr_metadata, kubernetes-ha-e2e]
     if: always() && needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_kubernetes_ha_e2e == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -542,7 +542,7 @@ jobs:
     name: Kubernetes Credential Drivers E2E result
     needs: [pr_metadata, kubernetes-credential-drivers-e2e]
     if: always() && needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_kubernetes_credential_drivers_e2e == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

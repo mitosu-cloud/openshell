@@ -88,7 +88,7 @@ jobs:
     name: Notify Prerelease Success
     needs: [build, publish, qualify]
     if: success()
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 2
     permissions: {}
     steps:
@@ -116,7 +116,7 @@ jobs:
     name: Notify Prerelease Failure
     needs: [build, publish, qualify]
     if: failure()
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 2
     permissions:
       actions: read

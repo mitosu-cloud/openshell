@@ -50,7 +50,7 @@ defaults:
 jobs:
   compute-versions:
     name: Compute Versions
-    runs-on: linux-amd64-cpu8
+    runs-on: [self-hosted, isolated-public-ci, linux-amd64-cpu8]
     timeout-minutes: 5
     defaults:
       run:
@@ -163,7 +163,7 @@ jobs:
   build-python-wheel:
     name: Build Python Wheel
     needs: [compute-versions]
-    runs-on: linux-amd64-cpu8
+    runs-on: [self-hosted, isolated-public-ci, linux-amd64-cpu8]
     timeout-minutes: 20
     defaults:
       run:

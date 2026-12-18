@@ -27,7 +27,7 @@ permissions:
 jobs:
   DCOAssistant:
     if: github.repository_owner == 'NVIDIA'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     steps:
       - name: "DCO Assistant"
         if: |

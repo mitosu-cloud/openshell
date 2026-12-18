@@ -26,7 +26,7 @@ env:
 jobs:
   build:
     name: Build linux/${{ matrix.architecture }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, runtime-control-publish, "${{ matrix.runner }}"]
     timeout-minutes: 90
     environment: runtime-release
     permissions:
@@ -37,11 +37,11 @@ jobs:
       matrix:
         include:
           - architecture: amd64
-            runner: ubuntu-24.04
+            runner: linux-amd64-cpu8
             gnu_target: x86_64-unknown-linux-gnu
             musl_target: x86_64-unknown-linux-musl
           - architecture: arm64
-            runner: ubuntu-24.04-arm
+            runner: linux-arm64-cpu8
             gnu_target: aarch64-unknown-linux-gnu
             musl_target: aarch64-unknown-linux-musl
     env:
@@ -247,7 +247,7 @@ jobs:
   publish-index:
     name: Publish immutable multi-architecture indexes
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, runtime-control-publish]
     timeout-minutes: 20
     environment: runtime-release
     permissions:

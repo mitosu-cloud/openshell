@@ -38,7 +38,7 @@ jobs:
             runner: linux-amd64-cpu8
           - arch: arm64
             runner: linux-arm64-cpu8
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     timeout-minutes: 10
     environment: ${{ inputs.github-environment }}
     concurrency:

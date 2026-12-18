@@ -127,7 +127,7 @@ jobs:
 
   protobuf-compatibility:
     name: Protobuf Compatibility
-    runs-on: linux-amd64-cpu8
+    runs-on: [self-hosted, isolated-public-ci, linux-amd64-cpu8]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -162,7 +162,7 @@ jobs:
       - feature-specific-integration
       - docker-e2e
       - vm-e2e
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 5
     permissions:
       contents: read

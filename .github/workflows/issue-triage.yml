@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   label-non-maintainer-issues:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     if: github.repository_owner == 'NVIDIA'
     steps:
       - name: Check contributor permissions

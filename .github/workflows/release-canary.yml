@@ -22,7 +22,7 @@ jobs:
   macos:
     name: macOS Homebrew
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    runs-on: macos-latest-xlarge
+    runs-on: [self-hosted, macOS, ARM64, isolated-public-ci]
     timeout-minutes: 20
     steps:
       - name: Ensure VM driver
@@ -37,8 +37,7 @@ jobs:
           openshell --version
           openshell status
 
-      # GitHub-hosted macOS runners do not expose the Hypervisor.framework
-      # support libkrun needs. Sandbox launch is covered by the VM E2E lane.
+      # The VM E2E job exercises sandbox launch on a virtualization-capable host.
       - name: Collect Homebrew diagnostics
         if: failure()
         run: |
@@ -56,7 +55,7 @@ jobs:
   ubuntu-deb:
     name: Ubuntu DEB
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 20
     steps:
       - name: Remove snapd
@@ -94,7 +93,7 @@ jobs:
   fedora:
     name: Fedora RPM
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    runs-on: linux-amd64-cpu8
+    runs-on: [self-hosted, isolated-public-ci, linux-amd64-cpu8]
     timeout-minutes: 20
     env:
       FEDORA_CANARY_CONTAINER: openshell-fedora-canary-${{ github.run_id }}-${{ github.run_attempt }}
@@ -194,7 +193,7 @@ jobs:
   ubuntu-snap-system-docker:
     name: Ubuntu snap with system Docker
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     env:
       OPENSHELL_INSTALL_METHOD: snap
     timeout-minutes: 20
@@ -316,7 +315,7 @@ jobs:
   ubuntu-snap-docker-preflight:
     name: Ubuntu snap Docker preflight
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     env:
       OPENSHELL_INSTALL_METHOD: snap
     timeout-minutes: 20
@@ -378,7 +377,7 @@ jobs:
   kubernetes:
     name: Kubernetes Helm (kind)
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 20
     env:
       KIND_CLUSTER_NAME: release-canary-${{ github.run_id }}

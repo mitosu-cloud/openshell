@@ -29,7 +29,7 @@ jobs:
           - arch: arm64
             rust_arch: aarch64
             runner: linux-arm64-cpu8
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

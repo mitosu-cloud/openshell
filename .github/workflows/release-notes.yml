@@ -29,7 +29,7 @@ permissions:
 jobs:
   release-notes:
     name: Write Release Notes
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 30
     continue-on-error: ${{ inputs.advisory }}
     env:

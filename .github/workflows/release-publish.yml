@@ -67,7 +67,7 @@ defaults:
 jobs:
   assemble:
     name: Assemble Release Assets
-    runs-on: linux-amd64-cpu8
+    runs-on: [self-hosted, isolated-public-ci, linux-amd64-cpu8]
     timeout-minutes: 10
     permissions:
       contents: write
@@ -229,7 +229,7 @@ jobs:
   tag-ghcr-release:
     name: Publish GHCR Images
     needs: assemble
-    runs-on: linux-amd64-cpu8
+    runs-on: [self-hosted, isolated-public-ci, linux-amd64-cpu8]
     timeout-minutes: 10
     permissions:
       actions: read
@@ -316,7 +316,7 @@ jobs:
   release-helm:
     name: Release Helm Chart (OCI)
     needs: tag-ghcr-release
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 10
     permissions:
       packages: write
@@ -348,7 +348,7 @@ jobs:
     name: Publish Release Assets
     needs: [assemble, release-helm, release-notes]
     if: ${{ !cancelled() && needs.assemble.result == 'success' && needs.release-helm.result == 'success' && (inputs.is-prerelease || inputs.release-notes-reused || needs.release-notes.result == 'success') }}
-    runs-on: linux-amd64-cpu8
+    runs-on: [self-hosted, isolated-public-ci, linux-amd64-cpu8]
     timeout-minutes: 10
     permissions:
       contents: write
@@ -533,7 +533,7 @@ jobs:
     name: Publish TypeScript SDK
     needs: release
     if: ${{ !inputs.is-prerelease }}
-    runs-on: linux-amd64-cpu8
+    runs-on: [self-hosted, isolated-public-ci, linux-amd64-cpu8]
     timeout-minutes: 15
     permissions:
       contents: read
@@ -599,7 +599,7 @@ jobs:
     name: Tag Go SDK
     needs: release
     if: ${{ !inputs.is-prerelease }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 5
     permissions:
       contents: write
