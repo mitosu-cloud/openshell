@@ -38,9 +38,9 @@ jobs:
             runner: linux-arm64-cpu8
           - arch: aarch64
             triple: aarch64-apple-darwin
-            runner: macos-15-xlarge
+            runner: macos-15-arm64
             entitlements-file: crates/openshell-driver-vm/entitlements.plist
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     timeout-minutes: 60
     defaults:
       run:

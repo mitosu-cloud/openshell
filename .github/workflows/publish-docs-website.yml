@@ -33,7 +33,7 @@ defaults:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 15
     steps:
       - name: Checkout docs website branch

@@ -31,7 +31,7 @@ permissions:
 jobs:
   e2e:
     name: E2E (rust-vm-${{ inputs.suite-name }})
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 90
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

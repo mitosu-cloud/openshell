@@ -89,7 +89,7 @@ jobs:
     # Bare runner: running kind-in-container hits nested-Docker / kubeconfig
     # complications. The runner has Docker; mise installs helm, kubectl, and
     # the Rust toolchain.
-    runs-on: ${{ inputs.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ inputs.runner }}"]
     timeout-minutes: 60
     permissions:
       actions: read

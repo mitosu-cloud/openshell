@@ -21,7 +21,7 @@ jobs:
     name: OpenShell / PR Issue Acceptance
     timeout-minutes: 5
     if: github.repository_owner == 'NVIDIA'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     steps:
       # pull_request_target supplies the trusted default-branch SHA. Load
       # only that helper; PR metadata is data, never executable code.

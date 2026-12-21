@@ -18,7 +18,7 @@ permissions:
 jobs:
   package:
     name: Package ${{ matrix.artifact }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -99,7 +99,7 @@ jobs:
   smoke-prover:
     name: Smoke packaged prover (${{ matrix.triple }})
     needs: package
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -112,7 +112,7 @@ jobs:
             runner: linux-arm64-cpu8
             package: prover-binary-linux-arm64
           - triple: aarch64-apple-darwin
-            runner: macos-15-xlarge
+            runner: macos-15-arm64
             package: prover-binary-macos
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -176,7 +176,7 @@ jobs:
   prover-checksums:
     name: Package prover checksums
     needs: smoke-prover
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 10
     steps:
       - name: Download packaged prover archives

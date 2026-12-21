@@ -16,7 +16,7 @@ permissions:
 jobs:
   e2e-gpu:
     name: "E2E Docker GPU (${{ matrix.name }})"
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, isolated-public-ci, "${{ matrix.runner }}"]
     continue-on-error: ${{ matrix.experimental }}
     timeout-minutes: 30
     strategy:
