@@ -3,8 +3,8 @@
 
 //! TLS support using tokio-rustls.
 
+use rustls::pki_types::pem::PemObject;
 use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -465,9 +465,7 @@ fn build_server_config(files: &TlsConfig) -> Result<Arc<ServerConfig>> {
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let file =
         File::open(path).map_err(|e| Error::tls(format!("failed to open cert file: {e}")))?;
-    let mut reader = BufReader::new(file);
-
-    let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(file)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| Error::tls(format!("failed to parse certificates: {e}")))?;
 
@@ -481,22 +479,11 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
 /// Load a private key from a PEM file.
 fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
     let file = File::open(path).map_err(|e| Error::tls(format!("failed to open key file: {e}")))?;
-    let mut reader = BufReader::new(file);
-
-    loop {
-        let item = rustls_pemfile::read_one(&mut reader)
-            .map_err(|e| Error::tls(format!("failed to parse key file: {e}")))?;
-
-        match item {
-            Some(rustls_pemfile::Item::Pkcs1Key(key)) => return Ok(key.into()),
-            Some(rustls_pemfile::Item::Pkcs8Key(key)) => return Ok(key.into()),
-            Some(rustls_pemfile::Item::Sec1Key(key)) => return Ok(key.into()),
-            None => break,
-            _ => {}
-        }
-    }
-
-    Err(Error::tls("no private key found in file"))
+    PrivateKeyDer::pem_reader_iter(file)
+        .next()
+        .transpose()
+        .map_err(|e| Error::tls(format!("failed to parse key file: {e}")))?
+        .ok_or_else(|| Error::tls("no private key found in file"))
 }
 
 /// Build an OCSF context for gateway-level (non-sandbox) events.

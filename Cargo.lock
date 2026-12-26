@@ -4204,7 +4204,6 @@ dependencies = [
  "rcgen",
  "reqwest 0.12.28",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "tar",
@@ -4254,7 +4253,6 @@ dependencies = [
  "reqwest 0.12.28",
  "rustix 1.1.4",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4783,7 +4781,6 @@ dependencies = [
  "russh-sftp",
  "rustix 1.1.4",
  "rustls",
- "rustls-pemfile",
  "seccompiler",
  "serde",
  "serde_json",
@@ -4817,7 +4814,6 @@ dependencies = [
  "rcgen",
  "rustix 1.1.4",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "socket2",
@@ -4929,7 +4925,6 @@ dependencies = [
  "russh",
  "rustix 1.1.4",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5104,7 +5099,6 @@ dependencies = [
  "rustix 1.1.4",
  "rustls",
  "rustls-native-certs",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha1 0.10.6",
@@ -6744,15 +6738,6 @@ dependencies = [
  "rustls-pki-types",
  "schannel",
  "security-framework",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]

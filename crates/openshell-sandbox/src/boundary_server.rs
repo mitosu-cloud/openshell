@@ -4104,9 +4104,12 @@ mod linux {
     fn load_tls_server_config(
         tls: &openshell_sandbox_backend::boundary_protocol::SandboxTlsServerConfig,
     ) -> io::Result<rustls::ServerConfig> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
         let certificate_bytes = std::fs::read(&tls.certificate_chain_path)?;
-        let certificates = rustls_pemfile::certs(&mut certificate_bytes.as_slice())
-            .collect::<Result<Vec<_>, _>>()?;
+        let certificates = CertificateDer::pem_reader_iter(certificate_bytes.as_slice())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if certificates.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -4116,7 +4119,10 @@ mod linux {
         openshell_crypto::tls::check_gateway_identity(&certificates, None)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let private_key_bytes = std::fs::read(&tls.private_key_path)?;
-        let private_key = rustls_pemfile::private_key(&mut private_key_bytes.as_slice())?
+        let private_key = PrivateKeyDer::pem_reader_iter(private_key_bytes.as_slice())
+            .next()
+            .transpose()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -4671,7 +4677,8 @@ mod linux {
 
         fn test_client_config(tls: &SandboxTlsClientConfig) -> rustls::ClientConfig {
             let mut roots = rustls::RootCertStore::empty();
-            for certificate in rustls_pemfile::certs(&mut tls.trust_anchor_pem.as_bytes()) {
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            for certificate in CertificateDer::pem_reader_iter(tls.trust_anchor_pem.as_bytes()) {
                 roots
                     .add(certificate.expect("parse test CA"))
                     .expect("add test CA");

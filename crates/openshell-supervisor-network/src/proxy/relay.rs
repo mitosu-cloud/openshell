@@ -478,7 +478,8 @@ mod tests {
         use crate::l7::tls::{CertCache, ProxyTlsState, SandboxCa, tls_terminate_client};
         let ca = SandboxCa::generate().unwrap();
         let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut ca.cert_pem().as_bytes()) {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        for cert in CertificateDer::pem_reader_iter(ca.cert_pem().as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
         let config = Arc::new(

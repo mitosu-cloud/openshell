@@ -3327,15 +3327,16 @@ mod tests {
     fn test_certificate_with_protocol_versions(
         protocol_versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> TestCertificate {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         openshell_crypto::tls::ensure_default_provider();
         let material =
             generate_sandbox_tls_material(test_session_id()).expect("generate test material");
-        let certificates = rustls_pemfile::certs(&mut material.certificate_chain_pem.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .expect("parse server certificate");
-        let private_key = rustls_pemfile::private_key(&mut material.private_key_pem.as_bytes())
-            .expect("parse server private key")
-            .expect("server private key");
+        let certificates =
+            CertificateDer::pem_reader_iter(material.certificate_chain_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse server certificate");
+        let private_key = PrivateKeyDer::from_pem_reader(material.private_key_pem.as_bytes())
+            .expect("parse server private key");
         let mut server_config =
             openshell_crypto::tls::server_builder_with_protocol_versions(protocol_versions)
                 .with_no_client_auth()

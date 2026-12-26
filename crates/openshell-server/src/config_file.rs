@@ -31,6 +31,7 @@ use openshell_core::{
     GatewayAuthConfig, GatewayInterceptorConfig, GatewayJwtConfig,
     GatewayProviderProfileSourceConfig, MtlsAuthConfig, OidcConfig,
 };
+use rustls::pki_types::pem::{self, SectionKind};
 use serde::{Deserialize, Serialize};
 
 /// Gateway configuration schema version supported by this build.
@@ -571,22 +572,27 @@ impl TryFrom<&MiddlewareServiceFileConfig> for SupervisorMiddlewareService {
 fn sanitize_ca_cert_pem(name: &str, path: &Path, pem: &[u8]) -> Result<Vec<u8>, ConfigFileError> {
     let mut sanitized = Vec::new();
     let mut certificate_count = 0;
-    for item in rustls_pemfile::read_all(&mut Cursor::new(pem)) {
-        let item = item.map_err(|source| ConfigFileError::MiddlewareTlsCaInvalid {
+    let mut reader = Cursor::new(pem);
+    while let Some((kind, certificate)) =
+        pem::from_buf(&mut reader).map_err(|source| ConfigFileError::MiddlewareTlsCaInvalid {
             name: name.to_string(),
             path: path.to_path_buf(),
             message: source.to_string(),
-        })?;
-        let rustls_pemfile::Item::X509Certificate(certificate) = item else {
+        })?
+    {
+        if kind == SectionKind::EchConfigList {
+            continue;
+        }
+        if kind != SectionKind::Certificate {
             return Err(ConfigFileError::MiddlewareTlsCaInvalid {
                 name: name.to_string(),
                 path: path.to_path_buf(),
                 message: "PEM bundle contains a non-certificate block".to_string(),
             });
-        };
+        }
         certificate_count += 1;
         sanitized.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
-        let encoded = base64::engine::general_purpose::STANDARD.encode(certificate.as_ref());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(certificate);
         for line in encoded.as_bytes().chunks(64) {
             sanitized.extend_from_slice(line);
             sanitized.push(b'\n');
