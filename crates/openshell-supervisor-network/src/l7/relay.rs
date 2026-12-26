@@ -4836,6 +4836,7 @@ network_policies:
                 tls_ca_cert_pem: Vec::new(),
                 audience: String::new(),
                 allow_insecure_transport: false,
+                require_post_quantum_transport: false,
             }],
         )
         .await
