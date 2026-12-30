@@ -62,6 +62,7 @@ tests:
   - it: renders runAsNonRoot and a seccomp profile on the backend CA hook
     template: templates/certgen.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       grpcRoute.backendTLSPolicy.enabled: true
     asserts:
@@ -81,6 +82,7 @@ tests:
   - it: renders JWT-only certgen hook when cert-manager owns TLS
     template: templates/certgen.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       pkiInitJob.enabled: false
     asserts:
@@ -120,6 +122,7 @@ tests:
   - it: renders JWT-only hook when cert-manager is enabled even if pkiInitJob remains enabled
     template: templates/certgen.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       pkiInitJob.enabled: true
       pkiInitJob.serverDnsNames:
@@ -176,6 +179,7 @@ tests:
   - it: labels the backend CA hook pod so that gateway selectors do not match it
     template: templates/certgen.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       grpcRoute.backendTLSPolicy.enabled: true
     asserts:

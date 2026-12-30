@@ -253,7 +253,7 @@ generate_gateway_jwt_bundle() {
   fi
 
   mkdir -p "$JWT_DIR"
-  openssl genpkey -algorithm ed25519 -out "$JWT_DIR/signing.pem" >/dev/null 2>&1
+  openssl genpkey -algorithm ML-DSA-87 -provparam ml-dsa.output_formats=seed-only -out "$JWT_DIR/signing.pem" >/dev/null 2>&1
   openssl pkey -in "$JWT_DIR/signing.pem" -pubout -out "$JWT_DIR/public.pem" >/dev/null 2>&1
   printf '%s\n' "$RUN_ID" >"$JWT_DIR/kid"
 }

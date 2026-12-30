@@ -674,6 +674,22 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if and (gt $maxReplicas 1) (not .Values.server.externalDbSecret) -}}
 {{- fail (printf "%s > 1 requires server.externalDbSecret; multiple gateway replicas cannot share the default per-pod SQLite database." $maxReplicasSource) -}}
 {{- end -}}
+{{- if and (gt $maxReplicas 1) .Values.server.disableTls -}}
+{{- fail "gateway replica forwarding requires TLS. Enable server TLS for multiple replicas." -}}
+{{- end -}}
+{{- $requirePostQuantum := .Values.server.tls.requirePostQuantum -}}
+{{- if not (kindIs "bool" $requirePostQuantum) -}}
+{{- fail "server.tls.requirePostQuantum must be a boolean." -}}
+{{- end -}}
+{{- if and (gt $maxReplicas 1) (not $requirePostQuantum) -}}
+{{- fail "gateway replica forwarding requires server.tls.requirePostQuantum=true." -}}
+{{- end -}}
+{{- if and $requirePostQuantum .Values.server.disableTls -}}
+{{- fail "server.tls.requirePostQuantum requires server TLS. Enable TLS or explicitly select the single-replica compatibility profile." -}}
+{{- end -}}
+{{- if and $requirePostQuantum .Values.certManager.enabled -}}
+{{- fail "the bundled cert-manager templates issue ECDSA certificates. Use the built-in PKI or supply ML-DSA-87 TLS Secrets for the post-quantum profile." -}}
+{{- end -}}
 {{- if and (eq $workloadKind "statefulset") (gt $maxReplicas 1) (not (get $workload "allowMultiReplicaStatefulSet" | default false)) -}}
 {{- fail (printf "%s > 1 with workload.kind=statefulset requires workload.allowMultiReplicaStatefulSet=true; use workload.kind=deployment for external database-backed multi-replica gateways." $maxReplicasSource) -}}
 {{- end -}}

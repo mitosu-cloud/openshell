@@ -5,6 +5,8 @@
 #   helm install ... -f values.yaml -f ci/values-cert-manager.yaml
 # Or add this file to skaffold manifests.helm.releases[].valuesFiles.
 server:
+  tls:
+    requirePostQuantum: false
   disableTls: false
 
 certManager:

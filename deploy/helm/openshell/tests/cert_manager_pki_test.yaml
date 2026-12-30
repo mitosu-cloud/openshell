@@ -12,6 +12,7 @@ tests:
   - it: defaults both server and client Certificates to the chart's own CA issuer
     template: templates/cert-manager-pki.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
     asserts:
       - equal:
@@ -34,6 +35,7 @@ tests:
   - it: default server Certificate includes internal SANs, IPs, and a fixed commonName
     template: templates/cert-manager-pki.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
     asserts:
       - equal:
@@ -56,6 +58,7 @@ tests:
   - it: internal server cert keeps chart CA issuer and internal SANs when serverIssuerRef is set
     template: templates/cert-manager-pki.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.serverIssuerRef.name: letsencrypt-prod
       certManager.serverIssuerRef.kind: ClusterIssuer
@@ -93,6 +96,7 @@ tests:
   - it: creates external server Certificate from serverIssuerRef with external SANs only
     template: templates/cert-manager-pki.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.serverIssuerRef.name: letsencrypt-prod
       certManager.serverIssuerRef.kind: ClusterIssuer
@@ -135,6 +139,7 @@ tests:
   - it: fails when serverIssuerRef is set but serverDnsNames contains internal-only names
     template: templates/cert-manager-pki.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.serverIssuerRef.name: letsencrypt-prod
       # serverDnsNames is left at the default which contains "openshell.openshell.svc", "localhost", etc.
@@ -145,6 +150,7 @@ tests:
   - it: fails when clientCaFromServerTlsSecret is false but clientCaSecretName is the default
     template: templates/cert-manager-pki.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.clientCaFromServerTlsSecret: false
     asserts:
@@ -154,6 +160,7 @@ tests:
   - it: client Certificate issuerRef is unaffected by serverIssuerRef
     template: templates/cert-manager-pki.yaml
     set:
+      server.tls.requirePostQuantum: false
       certManager.enabled: true
       certManager.serverIssuerRef.name: letsencrypt-prod
       certManager.serverIssuerRef.kind: ClusterIssuer

@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use crate::ExtensionAudience;
+use openshell_crypto::{CryptoError, jwt::managed::PublicKey};
 use serde::{Deserialize, Serialize};
 
 /// Maximum accepted lifetime for an extension bearer token.
@@ -43,6 +45,44 @@ pub struct ExtensionJwtClaims {
     pub caller_kind: ExtensionCallerKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_id: Option<String>,
+}
+
+impl ExtensionJwtClaims {
+    /// Authenticate a token against a trusted gateway key and the extension's exact audience.
+    pub fn verify(
+        token: &str,
+        key: &PublicKey,
+        kid: &str,
+        issuer: &str,
+        audience: &ExtensionAudience,
+        now: i64,
+    ) -> Result<Self, CryptoError> {
+        let claims: Self = key.verify(token, EXTENSION_JWT_TYP, kid)?;
+        let subject_valid = match (claims.caller_kind, claims.sandbox_id.as_deref()) {
+            (ExtensionCallerKind::Gateway, None) => claims.sub == issuer,
+            (ExtensionCallerKind::Supervisor, Some(id)) => {
+                !id.trim().is_empty()
+                    && claims.sub.strip_prefix("spiffe://openshell/sandbox/") == Some(id)
+            }
+            _ => false,
+        };
+        let lifetime = claims
+            .exp
+            .checked_sub(claims.iat)
+            .and_then(|secs| u64::try_from(secs).ok());
+        if claims.iss != issuer
+            || claims.aud != audience.as_str()
+            || claims.aud == issuer
+            || !subject_valid
+            || uuid::Uuid::parse_str(&claims.jti).is_err()
+            || claims.iat > now
+            || claims.exp <= now
+            || !lifetime.is_some_and(|secs| (1..=MAX_EXTENSION_TOKEN_TTL.as_secs()).contains(&secs))
+        {
+            return Err(CryptoError::Authentication);
+        }
+        Ok(claims)
+    }
 }
 
 #[cfg(test)]

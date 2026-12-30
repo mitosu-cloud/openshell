@@ -281,11 +281,7 @@ impl ReachabilityModel {
 
     /// Check satisfiability of an expression against the base constraints.
     pub fn check_sat(&self, expr: &Bool) -> SatResult {
-        self.solver.push();
-        self.solver.assert(expr);
-        let result = self.solver.check();
-        self.solver.pop(1);
-        result
+        self.solver.check_assumptions(std::slice::from_ref(expr))
     }
 }
 
@@ -327,7 +323,7 @@ mod tests {
         model.solver.assert(Bool::new_const("resource_limited"));
         let mut params = z3::Params::new();
         params.set_u32("rlimit", 1);
-        model.solver.set_params(&params);
+        model.solver.set_params(&params).unwrap();
         assert_eq!(model.solver.check(), SatResult::Unknown);
         assert!(run_all_queries(&model).is_err());
     }

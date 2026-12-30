@@ -14,7 +14,7 @@ repository.workspace = true
 # Only this feature selects the default backend. With defaults disabled an
 # embedder must install its backend before any crypto operation.
 default = ["aws-lc"]
-aws-lc = ["dep:aws-lc-rs", "rustls/aws_lc_rs", "rcgen/aws_lc_rs", "jsonwebtoken/aws_lc_rs", "tonic?/tls-aws-lc", "kube?/aws-lc-rs", "sqlx?/tls-rustls-aws-lc-rs"]
+aws-lc = ["dep:aws-lc-rs", "dep:ml-dsa", "rustls/aws_lc_rs", "rcgen/aws_lc_rs", "jsonwebtoken/aws_lc_rs", "tonic?/tls-aws-lc", "kube?/aws-lc-rs", "sqlx?/tls-rustls-aws-lc-rs"]
 tls-tonic = ["dep:tonic"]
 tls-kube = ["dep:kube", "dep:k8s-openapi"]
 tls-sqlx = ["dep:sqlx"]
@@ -34,7 +34,8 @@ x509-parser = { version = "0.18.1", default-features = false }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
-[dev-dependencies]
+base64 = { workspace = true }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "zeroize"], optional = true }
 serde_json = { workspace = true }
 
 [lints]

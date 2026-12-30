@@ -280,6 +280,9 @@ pub trait InProcessMiddleware: Send + Sync {
     }
 }
 
+/// Declares support for the managed middleware profile when requesting credentials.
+pub const POST_QUANTUM_MIDDLEWARE_HEADER: &str = "openshell-post-quantum-middleware";
+
 /// Default timeout for one supervisor middleware RPC.
 pub const DEFAULT_MIDDLEWARE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Smallest operator-configured supervisor middleware RPC timeout.

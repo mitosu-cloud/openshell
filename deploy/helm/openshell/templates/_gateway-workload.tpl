@@ -81,8 +81,10 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: status.podIP
+        {{- if not .Values.server.disableTls }}
         - name: OPENSHELL_PEER_ENDPOINT
-          value: {{ printf "%s://$(OPENSHELL_POD_IP):%d" (ternary "http" "https" (default false .Values.server.disableTls)) (int .Values.service.port) | quote }}
+          value: {{ printf "https://$(OPENSHELL_POD_IP):%d" (int .Values.service.port) | quote }}
+        {{- end }}
         {{- end }}
         - name: OPENSHELL_SERVICE_ACCOUNT_NAME
           value: {{ include "openshell.serviceAccountName" . | quote }}
@@ -95,12 +97,14 @@ spec:
         - name: OPENSHELL_PEER_POD_LABELS
           value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s" (include "openshell.name" .) .Release.Name | quote }}
         {{- if not .Values.server.disableTls }}
+        {{- if .Values.server.tls.requirePostQuantum }}
+        - name: OPENSHELL_TLS_POST_QUANTUM
+          value: "true"
+        {{- end }}
         - name: OPENSHELL_PEER_TLS_SERVER_NAME
           value: {{ printf "%s.%s.svc.cluster.local" (include "openshell.fullname" .) .Release.Namespace | quote }}
-        {{- if or .Values.pkiInitJob.enabled .Values.certManager.enabled }}
         - name: OPENSHELL_PEER_TLS_CA_FILE
           value: /etc/openshell-tls/server/ca.crt
-        {{- end }}
         {{- if eq (include "openshell.gatewayClientCaEnabled" .) "true" }}
         - name: OPENSHELL_PEER_TLS_CERT_FILE
           value: /etc/openshell-tls/peer-client/tls.crt

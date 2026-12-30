@@ -243,6 +243,11 @@ setup_overlay_root() {
         exit 0
     fi
 
+    # The merged root inherits the upper directory's ownership and mode.
+    # Host-created ext4 images may carry a private umask and host UID here.
+    chown 0:0 /overlay/upper
+    chmod 0755 /overlay/upper
+
     mount --bind / /lower
     mount -o remount,bind,ro /lower 2>/dev/null || true
 

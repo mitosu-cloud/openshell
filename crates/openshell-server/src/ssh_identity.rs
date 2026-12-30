@@ -369,6 +369,11 @@ impl SshIdentityStore {
             .ok_or_else(|| Status::unavailable("sandbox SSH host key is unavailable"))?;
         let key = PrivateKey::from_openssh(&private_key)
             .map_err(|_| Status::internal("invalid stored sandbox SSH host key"))?;
+        if key.algorithm() != Algorithm::MlDsa44Ed25519 || key.is_encrypted() {
+            return Err(Status::failed_precondition(
+                "sandbox requires a composite SSH host identity",
+            ));
+        }
         if key.public_key().fingerprint(HashAlg::Sha256).to_string() != identity.fingerprint {
             return Err(Status::internal(
                 "sandbox SSH identity does not match its stored key",
@@ -425,7 +430,7 @@ impl SshIdentityStore {
                 "sandbox SSH host key is missing; refusing to replace its identity",
             ));
         }
-        let key = PrivateKey::random(&mut rand_ssh::rng(), Algorithm::Ed25519)
+        let key = PrivateKey::random(&mut rand_ssh::rng(), Algorithm::MlDsa44Ed25519)
             .map_err(|_| Status::internal("generate sandbox SSH host key failed"))?;
         let private_key = key
             .to_openssh(russh::keys::ssh_key::LineEnding::default())

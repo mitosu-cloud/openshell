@@ -43,7 +43,7 @@ use openshell_extension_core::{BearerTokenSlot, ExtensionCredentialStore};
 use tonic::Status;
 use tonic::metadata::AsciiMetadataValue;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+use tonic::transport::Channel;
 use tracing::{debug, info, warn};
 
 /// Preserve the gRPC status as a source so callers can classify retryable errors.
@@ -370,68 +370,11 @@ impl tonic::service::Interceptor for AuthInterceptor {
     }
 }
 
-/// Build the plain (un-intercepted) gRPC channel.
-///
-/// When the endpoint uses `https://`, server-authenticated TLS is configured
-/// using this env var:
-/// - `OPENSHELL_TLS_CA` -- path to the CA certificate
-///
-/// When the endpoint uses `http://`, a plaintext connection is used (for
-/// deployments where TLS is disabled, e.g. behind a Cloudflare Tunnel).
+/// Establish the supervisor transport before attaching bootstrap or session credentials.
 async fn build_plain_channel(endpoint: &str) -> Result<Channel> {
-    let mut ep = Endpoint::from_shared(endpoint.to_string())
-        .into_diagnostic()
-        .wrap_err("invalid gRPC endpoint")?
-        .connect_timeout(Duration::from_secs(10))
-        .http2_keep_alive_interval(Duration::from_secs(10))
-        .keep_alive_while_idle(true)
-        .keep_alive_timeout(Duration::from_secs(20))
-        // Match the gateway-side HTTP/2 flow control (see `multiplex.rs`).
-        // Adaptive sizing lets idle streams stay tiny while bulk
-        // RelayStream data flows get a BDP-sized window.
-        .http2_adaptive_window(true);
-
-    let tls_enabled = endpoint.starts_with("https://");
-
-    // TODO: The TLS CA is loaded once here and never re-read. The gateway
-    // server side supports hot-reload (ArcSwap + notify in tls.rs). The
-    // supervisor should do the same so that cert-manager rotations take
-    // effect without restarting the sandbox.
-    if tls_enabled {
-        let ca_path = std::env::var(sandbox_env::TLS_CA)
-            .into_diagnostic()
-            .wrap_err("OPENSHELL_TLS_CA is required")?;
-        let ca_pem = std::fs::read(&ca_path)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to read CA cert from {ca_path}"))?;
-
-        // Trust only the configured CA — this is the chart's internal CA
-        // that signs the gateway's internal server certificate. The gateway uses SNI-based
-        // certificate selection to present this internal cert to supervisor
-        // connections, so no public root trust is needed here.
-        //
-        // Do NOT add `.with_native_roots()` or `.with_webpki_roots()` here:
-        // the supervisor runs inside the user-selected sandbox image
-        // (Docker/Podman drivers), and broadening the trust store would let
-        // an attacker who controls the image + DNS present a publicly valid
-        // certificate and intercept the supervisor→gateway TLS connection.
-        let mut tls_config = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca_pem));
-        if let Ok(server_name) = std::env::var(sandbox_env::GATEWAY_TLS_SERVER_NAME)
-            && !server_name.is_empty()
-        {
-            tls_config = tls_config.domain_name(server_name);
-        }
-
-        ep = ep
-            .tls_config(tls_config)
-            .into_diagnostic()
-            .wrap_err("failed to configure TLS")?;
-    }
-
-    ep.connect()
-        .await
-        .into_diagnostic()
-        .wrap_err("failed to connect to OpenShell server")
+    let ca = std::env::var_os(sandbox_env::TLS_CA).map(std::path::PathBuf::from);
+    let name = std::env::var(sandbox_env::GATEWAY_TLS_SERVER_NAME).ok();
+    crate::gateway_transport::supervisor_channel(endpoint, ca.as_deref(), name.as_deref()).await
 }
 
 /// Marks the current client span failed unless the call finishes successfully.
@@ -566,9 +509,7 @@ pub async fn connect_channel_pub(gateway: &GatewayEndpoint) -> Result<AuthedChan
 
 /// Build a credential-free gateway channel for callers that attach their own bearer.
 ///
-/// Uses the supervisor-side transport settings: server-authenticated TLS from
-/// `OPENSHELL_TLS_CA` and `OPENSHELL_GATEWAY_TLS_SERVER_NAME` for `https`
-/// endpoints, plaintext for `http` ones.
+/// Remote endpoints require hybrid TLS and the configured gateway CA.
 pub async fn connect_gateway_channel(endpoint: &str) -> Result<Channel> {
     build_plain_channel(endpoint).await
 }
@@ -759,10 +700,25 @@ async fn refresh_extension_credentials_with_client(
         return Ok(HashMap::new());
     }
 
+    let managed: std::collections::HashSet<_> = services
+        .iter()
+        .filter(|service| service.require_post_quantum_transport)
+        .map(|service| service.name.as_str())
+        .collect();
+    for name in &managed {
+        store.require_post_quantum(name);
+    }
+    let mut request = tonic::Request::new(RefreshSandboxTokenRequest {
+        extension_service_names: names.clone(),
+    });
+    if !managed.is_empty() {
+        request.metadata_mut().insert(
+            crate::middleware::POST_QUANTUM_MIDDLEWARE_HEADER,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+    }
     let response = client
-        .refresh_sandbox_token(RefreshSandboxTokenRequest {
-            extension_service_names: names.clone(),
-        })
+        .refresh_sandbox_token(request)
         .await
         .into_diagnostic()
         .wrap_err("failed to refresh extension service credentials")?
@@ -809,8 +765,8 @@ async fn refresh_extension_credentials_with_client(
     }
 
     // Commit only after the gateway, Sandbox Protocol, and extension
-    // credentials have all been parsed and validated. The remaining updates
-    // repeat those validations but cannot fail for the validated inputs.
+    // credentials have all been parsed and validated. A concurrent transport
+    // upgrade can still refuse a compatibility credential without downgrading its slot.
     credentials.install_gateway_bearer(gateway_bearer);
     #[cfg(feature = "jwt")]
     if let Some(sandbox_slot) = credentials.inner.sandbox_bearer.as_ref() {
@@ -831,7 +787,13 @@ async fn refresh_extension_credentials_with_client(
     let mut selected = HashMap::with_capacity(validated.len());
     for (name, (token, expires_at_ms)) in validated {
         let slot = store
-            .install(&name, &token, expires_at_ms, now_ms)
+            .install_for_transport(
+                &name,
+                &token,
+                expires_at_ms,
+                now_ms,
+                managed.contains(name.as_str()),
+            )
             .into_diagnostic()
             .wrap_err("gateway returned an invalid extension credential")?;
         selected.insert(name, slot);
@@ -2125,6 +2087,13 @@ impl CachedOpenShellClient {
         &self,
         services: &[crate::proto::SupervisorMiddlewareService],
     ) -> Result<HashMap<String, BearerTokenSlot>> {
+        for service in services
+            .iter()
+            .filter(|service| service.require_post_quantum_transport)
+        {
+            self.extension_credentials
+                .require_post_quantum(&service.name);
+        }
         let names = authenticated_service_names(services);
         if names.is_empty() {
             return Ok(HashMap::new());
@@ -2159,11 +2128,16 @@ impl CachedOpenShellClient {
         if names.is_empty() || !self.extension_credentials.needs_refresh(&names, now_ms()) {
             return Ok(());
         }
-        let services = names
+        let services = self
+            .extension_credentials
+            .registered_transports()
             .into_iter()
-            .map(|name| crate::proto::SupervisorMiddlewareService {
-                name,
-                ..Default::default()
+            .map(|(name, require_post_quantum_transport)| {
+                crate::proto::SupervisorMiddlewareService {
+                    name,
+                    require_post_quantum_transport,
+                    ..Default::default()
+                }
             })
             .collect::<Vec<_>>();
         self.refresh_extension_credentials(&services)

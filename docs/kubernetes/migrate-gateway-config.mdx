@@ -21,7 +21,7 @@ generically and cannot determine whether an arbitrary string such as
 `api_token` is confidential. It rejects `database_url`, inline URL credentials,
 and PEM private keys, but is not a general secret scanner.
 
-Keep `server.disableTls`, TLS Secret names, `server.hostGatewayIP`, `server.externalDbSecret`,
+Keep `server.disableTls`, `server.tls.requirePostQuantum`, TLS Secret names, `server.hostGatewayIP`, `server.externalDbSecret`,
 `server.sandboxNamespace`, `server.oidc.caConfigMapName`, certificate settings and
 Service settings: these own Kubernetes resources. The chart derives their
 runtime counterparts.

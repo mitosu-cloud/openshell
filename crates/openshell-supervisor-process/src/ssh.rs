@@ -95,9 +95,9 @@ pub fn parse_host_key(key: Option<&openshell_core::jwt::SecretSshHostKey>) -> Re
     })?;
     let key = PrivateKey::from_openssh(key.expose_secret())
         .map_err(|_| miette::miette!("invalid sandbox SSH host key"))?;
-    if key.algorithm() != Algorithm::Ed25519 || key.is_encrypted() {
+    if key.algorithm() != Algorithm::MlDsa44Ed25519 || key.is_encrypted() {
         return Err(miette::miette!(
-            "sandbox SSH host key must be an unencrypted Ed25519 key"
+            "sandbox SSH host key must be an unencrypted ssh-mldsa44-ed25519 key"
         ));
     }
     Ok(key)
@@ -119,6 +119,14 @@ fn ssh_server_init(
         keepalive_max: 3,
         ..Default::default()
     };
+    config.preferred.key = vec![Algorithm::MlDsa44Ed25519].into();
+    config.preferred.cipher = vec![russh::cipher::AES_256_GCM].into();
+    config.preferred.kex = vec![
+        russh::kex::MLKEM768X25519_SHA256,
+        russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+        russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+    ]
+    .into();
     config.keys.push(host_key);
 
     let config = Arc::new(config);
@@ -484,7 +492,7 @@ impl russh::server::Handler for SshHandler {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _public_key: &russh::keys::PublicKey,
+        _public_key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         Ok(Auth::Accept)
     }
@@ -1620,12 +1628,20 @@ mod tests {
         let secret = openshell_core::jwt::SecretSshHostKey::new("secret-invalid-key".to_string());
         let error = parse_host_key(Some(&secret)).unwrap_err().to_string();
         assert!(!error.contains(secret.expose_secret()));
-        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::MlDsa44Ed25519).unwrap();
         let secret = openshell_core::jwt::SecretSshHostKey::new(
             key.to_openssh(russh::keys::ssh_key::LineEnding::default())
                 .unwrap()
                 .to_string(),
         );
+        let classical = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let old = openshell_core::jwt::SecretSshHostKey::new(
+            classical
+                .to_openssh(russh::keys::ssh_key::LineEnding::default())
+                .unwrap()
+                .to_string(),
+        );
+        assert!(parse_host_key(Some(&old)).is_err());
         let decoded = parse_host_key(Some(&secret)).unwrap();
         assert_eq!(key.public_key(), decoded.public_key());
     }
@@ -1633,7 +1649,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pinned_identity_matches_direct_and_relayed_ssh_after_listener_restart() {
-        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        check_pinned_sessions(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires OpenSSH with composite signatures and nc with Unix socket support"]
+    async fn portable_client_verifies_the_gateway_pin() {
+        check_pinned_sessions(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn check_pinned_sessions(portable: bool) {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::MlDsa44Ed25519).unwrap();
         let fingerprint = key
             .public_key()
             .fingerprint(russh::keys::HashAlg::Sha256)
@@ -1696,6 +1724,48 @@ mod tests {
                 .await
                 .is_err()
             );
+            let mut weaker = russh::client::Config::default();
+            weaker.preferred.cipher = vec![russh::cipher::AES_128_CTR].into();
+            let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            assert!(
+                russh::client::connect_stream(
+                    Arc::new(weaker),
+                    stream,
+                    PinnedServerKey(fingerprint.clone()),
+                )
+                .await
+                .is_err()
+            );
+
+            if portable {
+                use openshell_core::forward::{SandboxHostPin, sandbox_ssh_args, shell_escape};
+                let proxy = format!("nc -U {}", shell_escape(socket.to_str().unwrap()));
+                for (valid, expected) in [
+                    (true, fingerprint.as_str()),
+                    (false, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                ] {
+                    let pin = SandboxHostPin::parse(expected).unwrap();
+                    let child = tokio::process::Command::new("ssh")
+                        .args(["-F", "/dev/null", "-o", "BatchMode=yes"])
+                        .args(sandbox_ssh_args(&proxy, "DEBUG1", &pin))
+                        .args(["sandbox", "true"])
+                        .kill_on_drop(true)
+                        .output();
+                    let output = tokio::time::timeout(Duration::from_secs(15), child)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let log = String::from_utf8_lossy(&output.stderr);
+                    assert!(log.contains("kex: client->server cipher: aes256-gcm@openssh.com"), "{log}");
+                    assert!(log.contains("kex: server->client cipher: aes256-gcm@openssh.com"), "{log}");
+                    assert_eq!(log.contains("Authenticated to "), valid, "{log}");
+                    assert_eq!(
+                        log.contains("Host key verification failed"),
+                        !valid,
+                        "{log}"
+                    );
+                }
+            }
             server.abort();
             let _ = server.await;
         }

@@ -41,7 +41,8 @@ done
 
 TMPDIR="$(mktemp -d)"
 LOG_DIR="$TMPDIR/logs"
-JWT_DIR="$TMPDIR/jwt"
+JWT_DIR="$TMPDIR/tls/jwt"
+GATEWAY_STATE="$TMPDIR/state"
 GATEWAY_CONFIG="$TMPDIR/gateway.toml"
 POLICY_FILE="$TMPDIR/policy.yaml"
 PROFILE_DIR="$TMPDIR/profiles"
@@ -57,7 +58,7 @@ fi
 # the PID for uniqueness; the full RUN_ID is kept for log directory naming.
 SANDBOX_NAME="gs-$$-$RANDOM"
 
-mkdir -p "$LOG_DIR" "$PROFILE_DIR"
+mkdir -p "$LOG_DIR" "$PROFILE_DIR" "$GATEWAY_STATE"
 cp "$EXAMPLE_DIR"/profiles/*.yaml "$PROFILE_DIR"/
 
 cleanup() {
@@ -125,10 +126,10 @@ choose_port_block() {
   exit 1
 }
 
-PORT_BASE="$(choose_port_block 3)"
-INTERCEPTOR_ADDR="127.0.0.1:$PORT_BASE"
-GATEWAY_PORT="$((PORT_BASE + 1))"
-HEALTH_PORT="$((PORT_BASE + 2))"
+PORT_BASE="$(choose_port_block 2)"
+INTERCEPTOR_ADDR="unix://$TMPDIR/policy.sock"
+GATEWAY_PORT="$PORT_BASE"
+HEALTH_PORT="$((PORT_BASE + 1))"
 GATEWAY_ADDR="127.0.0.1:$GATEWAY_PORT"
 HEALTH_ADDR="127.0.0.1:$HEALTH_PORT"
 GATEWAY_ENDPOINT="http://$GATEWAY_ADDR"
@@ -311,15 +312,8 @@ wait_for_profile() {
 }
 
 generate_gateway_jwt_bundle() {
-  if ! command -v openssl >/dev/null 2>&1; then
-    echo "openssl is required to generate local smoke-test gateway JWT keys" >&2
-    exit 1
-  fi
-
-  mkdir -p "$JWT_DIR"
-  openssl genpkey -algorithm ed25519 -out "$JWT_DIR/signing.pem" >/dev/null 2>&1
-  openssl pkey -in "$JWT_DIR/signing.pem" -pubout -out "$JWT_DIR/public.pem" >/dev/null 2>&1
-  printf '%s\n' "$RUN_ID" >"$JWT_DIR/kid"
+  XDG_CONFIG_HOME="$TMPDIR/config" "$ROOT/target/debug/openshell-gateway" \
+    generate-certs --output-dir "$TMPDIR/tls"
 }
 
 write_gateway_config() {
@@ -328,6 +322,7 @@ write_gateway_config() {
 version = 2
 
 [openshell.gateway]
+compute_driver = "docker"
 provider_profile_sources = [
   { type = "interceptor", name = "provider-governance" },
 ]
@@ -343,7 +338,7 @@ gateway_id = "$RUN_ID"
 
 [[openshell.gateway.interceptors]]
 name = "provider-governance"
-grpc_endpoint = "http://$INTERCEPTOR_ADDR"
+grpc_endpoint = "$INTERCEPTOR_ADDR"
 order = 10
 failure_policy = "fail_closed"
 binding_policy = "allowlist"
@@ -378,6 +373,9 @@ phases = ["validate"]
 [[openshell.gateway.interceptors.bindings]]
 rpc = "openshell.v1.OpenShell/DeleteProviderProfile"
 phases = ["validate"]
+
+[openshell.drivers.docker]
+sandbox_label = "$RUN_ID"
 EOF
 }
 
@@ -390,11 +388,19 @@ start_interceptor() {
     --gateway-endpoint "$GATEWAY_ENDPOINT" \
     --policy-watch-interval-ms 250 >"$INTERCEPTOR_LOG" 2>&1 &
   INTERCEPTOR_PID=$!
+  for _ in {1..100}; do
+    if [[ -S "$TMPDIR/policy.sock" ]]; then
+      return
+    fi
+    kill -0 "$INTERCEPTOR_PID" 2>/dev/null || fail "interceptor starts"
+    sleep 0.1
+  done
+  fail "interceptor creates its private socket"
 }
 
 start_gateway() {
   printf 'INFO starting gateway\n'
-  env -u OPENSHELL_COMPUTE_DRIVER "$ROOT/target/debug/openshell-gateway" \
+  env -u OPENSHELL_COMPUTE_DRIVER XDG_STATE_HOME="$GATEWAY_STATE" "$ROOT/target/debug/openshell-gateway" \
     --config "$GATEWAY_CONFIG" \
     --bind-address 127.0.0.1 \
     --port "$GATEWAY_PORT" \
@@ -485,16 +491,18 @@ EOF
 
   local sandbox_id
   sandbox_id="$("${CLI[@]}" sandbox get "$SANDBOX_NAME" | awk '/Id:/ && !found { print $2; found=1 }')"
-  if [[ -z "$sandbox_id" ]]; then
+  if [[ ! "$sandbox_id" =~ ^[[:alnum:]_-]+$ ]]; then
     fail "reads governed sandbox id"
   fi
   pass "reads governed sandbox id"
 
+  local auth_bundle="$GATEWAY_STATE/openshell/docker-sandbox-tokens/$RUN_ID/$sandbox_id/supervisor-auth.json"
+  [[ -r "$auth_bundle" ]] || fail "reads the sandbox launch authentication bundle"
+
   run_step \
     "denies authenticated governance bypasses without changing policy" \
     "$EXAMPLE_DIR/target/debug/governance-smoke-client" \
-    "$GATEWAY_ENDPOINT" "$SANDBOX_NAME" "$sandbox_id" \
-    "$JWT_DIR/signing.pem" "$RUN_ID" "$RUN_ID"
+    "$GATEWAY_ENDPOINT" "$SANDBOX_NAME" "$auth_bundle"
 
   local initial_policy_signature
   initial_policy_signature="$(policy_signature_for_sandbox "$SANDBOX_NAME")"
@@ -663,7 +671,7 @@ run_setup_step "building gateway" cargo build --quiet -p openshell-gateway --bin
 run_setup_step "building governance interceptor" cargo build --quiet --manifest-path "$EXAMPLE_DIR/Cargo.toml"
 run_setup_step "building CLI" cargo build --quiet -p openshell-cli --bin openshell
 
-generate_gateway_jwt_bundle
+run_setup_step "generating gateway signing keys" generate_gateway_jwt_bundle
 cp "$EXAMPLE_DIR/policy.yaml" "$POLICY_FILE"
 write_gateway_config
 start_interceptor

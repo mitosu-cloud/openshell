@@ -3,51 +3,47 @@
 
 //! Authenticated negative-path client for the governance example smoke suite.
 
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use std::fs::File;
+use std::time::Duration;
+
+use openshell_core::gateway_transport::{connect_tls, is_loopback_http_endpoint};
+use openshell_core::jwt::SupervisorAuthBundle;
 use openshell_core::proto::{
     GetSandboxConfigRequest, NetworkActivitySummary, PolicyChunk, SubmitPolicyAnalysisRequest,
     UpdateConfigRequest, open_shell_client::OpenShellClient,
 };
-use openshell_crypto::jwt::encode;
-use serde::Serialize;
 use tonic::Code;
 use tonic::metadata::AsciiMetadataValue;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
-
-#[derive(Serialize)]
-struct SandboxJwtClaims {
-    sub: String,
-    iss: String,
-    aud: String,
-    iat: i64,
-    exp: i64,
-    sandbox_id: String,
-}
+use tonic::transport::Endpoint;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: governance-smoke-client <endpoint> <sandbox-name> <sandbox-id> \
-        <gateway-signing-key> <gateway-kid> <gateway-id>";
+    let usage = "usage: governance-smoke-client <endpoint> <sandbox-name> \
+        <supervisor-auth-bundle> [gateway-ca]";
     let endpoint = args.next().ok_or(usage)?;
     let sandbox_name = args.next().ok_or(usage)?;
-    let sandbox_id = args.next().ok_or(usage)?;
-    let signing_key_path = args.next().ok_or(usage)?;
-    let gateway_kid = args.next().ok_or(usage)?;
-    let gateway_id = args.next().ok_or(usage)?;
+    let auth_bundle_path = args.next().ok_or(usage)?;
+    let gateway_ca = args.next();
     if args.next().is_some() {
         return Err(usage.into());
     }
 
-    let token = mint_sandbox_token(
-        &std::fs::read(signing_key_path)?,
-        &gateway_kid,
-        &gateway_id,
-        &sandbox_id,
-    )?;
-    let channel = Channel::from_shared(endpoint)?.connect().await?;
-    let bearer = AsciiMetadataValue::try_from(format!("Bearer {token}"))?;
+    let channel = match gateway_ca {
+        Some(ca) => connect_tls(&endpoint, None, &std::fs::read(ca)?, None).await?,
+        None if is_loopback_http_endpoint(&endpoint) => {
+            Endpoint::from_shared(endpoint)?
+                .connect_timeout(Duration::from_secs(10))
+                .connect()
+                .await?
+        }
+        None => return Err("gateway requires HTTPS with an enrolled CA".into()),
+    };
+    let bundle: SupervisorAuthBundle = serde_json::from_reader(File::open(auth_bundle_path)?)?;
+    bundle.validate()?;
+    let bearer =
+        AsciiMetadataValue::try_from(format!("Bearer {}", bundle.gateway_token.expose_secret()))?;
     let interceptor = move |mut request: tonic::Request<()>| {
         request
             .metadata_mut()
@@ -55,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(request)
     };
     let mut client = OpenShellClient::new(InterceptedService::new(channel, interceptor));
+    let workspace = Some(openshell_core::proto::workspace_selector("default"));
 
     let before = client
         .get_sandbox_config(GetSandboxConfigRequest {
@@ -86,9 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy_result = client
         .update_config(UpdateConfigRequest {
             sandbox: sandbox_name.clone(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(
-                "default".to_string(),
-            )),
+            workspace_scope: workspace.clone(),
             policy: Some(widened_policy),
             ..Default::default()
         })
@@ -98,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proposal_result = client
         .submit_policy_analysis(SubmitPolicyAnalysisRequest {
             name: sandbox_name.clone(),
+            workspace_scope: workspace.clone(),
             proposed_chunks: vec![PolicyChunk {
                 rule_name: "sandbox_added".to_string(),
                 proposed_rule: Some(added_rule),
@@ -113,6 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     client
         .submit_policy_analysis(SubmitPolicyAnalysisRequest {
             name: sandbox_name.clone(),
+            workspace_scope: workspace,
             network_activity_summaries: vec![NetworkActivitySummary {
                 network_activity_count: 1,
                 ..Default::default()
@@ -140,27 +137,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("authenticated governance bypasses denied; telemetry accepted; policy unchanged");
     Ok(())
-}
-
-fn mint_sandbox_token(
-    signing_key_pem: &[u8],
-    kid: &str,
-    gateway_id: &str,
-    sandbox_id: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let identity = format!("openshell-gateway:{gateway_id}");
-    let claims = SandboxJwtClaims {
-        sub: format!("spiffe://openshell/sandbox/{sandbox_id}"),
-        iss: identity.clone(),
-        aud: identity,
-        iat: 0,
-        exp: 0,
-        sandbox_id: sandbox_id.to_string(),
-    };
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.kid = Some(kid.to_string());
-    let key = EncodingKey::from_ed_pem(signing_key_pem)?;
-    Ok(encode(&header, &claims, &key)?)
 }
 
 fn expect_permission_denied<T>(

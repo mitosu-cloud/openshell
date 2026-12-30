@@ -30,9 +30,16 @@ const REFRESH_ROTATION_ID_ANNOTATION: &str = "internal.openshell.ai/refresh-rota
 pub struct RefreshRequestHash(String);
 
 impl RefreshRequestHash {
-    pub fn from_extension_services(names: &[String]) -> Result<Self, CryptoError> {
+    pub fn from_extension_services(
+        names: &[String],
+        supports_post_quantum_middleware_transport: bool,
+    ) -> Result<Self, CryptoError> {
         let mut digest = openshell_crypto::sha256_digest()?;
-        digest.update(b"openshell-refresh-v1\0")?;
+        if supports_post_quantum_middleware_transport {
+            digest.update(b"openshell-refresh-post-quantum-middleware-v1\0")?;
+        } else {
+            digest.update(b"openshell-refresh-v1\0")?;
+        }
         for name in names {
             let length = u64::try_from(name.len()).unwrap_or(u64::MAX);
             digest.update(&length.to_be_bytes())?;
@@ -412,9 +419,18 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn refresh_replay_is_bound_to_middleware_transport_support() {
+        let names = ["content-guard".to_string()];
+        assert_ne!(
+            RefreshRequestHash::from_extension_services(&names, false).unwrap(),
+            RefreshRequestHash::from_extension_services(&names, true).unwrap()
+        );
+    }
+
+    #[test]
     fn refresh_hashes_and_token_ids_preserve_legacy_bytes() {
         assert_eq!(
-            RefreshRequestHash::from_extension_services(&["alpha".into(), "beta".into()])
+            RefreshRequestHash::from_extension_services(&["alpha".into(), "beta".into()], false)
                 .unwrap()
                 .to_string(),
             "42627fafd657ebd41917ab717004cfd73b765d158e5c59404ba3af91ccc144e4"
@@ -551,7 +567,7 @@ mod tests {
         persist_sandbox(&store, SandboxPhase::Ready).await;
         let first = principal(1, Uuid::from_u128(1));
 
-        let request_hash = RefreshRequestHash::from_extension_services(&[]).unwrap();
+        let request_hash = RefreshRequestHash::from_extension_services(&[], false).unwrap();
         let expected = authorize_persisted(&store, &first)
             .await
             .expect("current identity")

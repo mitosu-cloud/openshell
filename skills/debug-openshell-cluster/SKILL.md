@@ -37,6 +37,13 @@ not enable those runtimes on Windows.
 See the [compute driver reference](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/runtimes)
 for selective-build options and external-driver configuration.
 
+The Helm chart requires TLS 1.3, X25519MLKEM768, AES-256-GCM, and ML-DSA-87
+by default. Check the gateway workload for `OPENSHELL_TLS_POST_QUANTUM=true`.
+If the chain is ineligible, inspect the gateway and client CA Secrets and use
+the built-in issuer or matching ML-DSA-87 identities. A single-replica
+compatibility deployment using the bundled ECDSA cert-manager issuer or an
+external TLS terminator explicitly sets `server.tls.requirePostQuantum=false`.
+
 For local evaluation only, TLS may be disabled and the gateway can be reached through `http://127.0.0.1:<port>`.
 
 ## Prerequisites

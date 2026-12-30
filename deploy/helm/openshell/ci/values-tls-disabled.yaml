@@ -4,6 +4,8 @@
 # CI lint target: TLS disabled (plaintext HTTP, no client cert requirement).
 # Typical when a reverse proxy or tunnel terminates TLS at the edge.
 server:
+  tls:
+    requirePostQuantum: false
   disableTls: true
 pkiInitJob:
   enabled: false

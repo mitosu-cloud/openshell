@@ -547,6 +547,9 @@ server:
     # fully trusted fronting proxy. Leave false for shared or production clusters.
     allowUnauthenticatedUsers: false
   tls:
+    # -- Require TLS 1.3, X25519MLKEM768, AES-256-GCM and ML-DSA-87 identities.
+    # Set false only for a single-replica compatibility deployment that requires an external TLS profile.
+    requirePostQuantum: true
     # -- K8s secret (type kubernetes.io/tls) with tls.crt and tls.key for the server.
     certSecretName: openshell-server-tls
     # -- Enable mTLS client certificate authentication. When false, the gateway

@@ -1464,6 +1464,7 @@ async fn http_health_check(server: &str, tls: &TlsOptions) -> Result<Option<Stat
     let uri: hyper::Uri = format!("{base}/healthz").parse().into_diagnostic()?;
 
     let scheme = uri.scheme_str().unwrap_or("https");
+    let managed = tls.managed_mtls(server)?;
     let https = if tls.gateway_insecure && scheme.eq_ignore_ascii_case("https") {
         let insecure_config = build_insecure_rustls_config()?;
         HttpsConnectorBuilder::new()
@@ -1480,7 +1481,11 @@ async fn http_health_check(server: &str, tls: &TlsOptions) -> Result<Option<Stat
             .build()
     } else {
         let materials = require_tls_materials(server, tls)?;
-        let tls_config = build_rustls_config(&materials)?;
+        let tls_config = if managed {
+            crate::tls::managed_rustls_config(&materials)?
+        } else {
+            build_rustls_config(&materials)?
+        };
         HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
             .https_only()

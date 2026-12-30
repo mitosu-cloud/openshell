@@ -70,9 +70,8 @@ async fn proxy_exits_with_stdin_open(relay_status: tonic::Status) {
             &format!("http://{address}/proxy/connect"),
             "--sandbox",
             "repro",
-            "--token",
-            "test-token",
         ])
+        .env(openshell_core::forward::SSH_PROXY_TOKEN_ENV, "test-token")
         .env("XDG_CONFIG_HOME", config.path())
         .env("OPENSHELL_TELEMETRY_ENABLED", "false")
         .stdin(Stdio::piped())

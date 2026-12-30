@@ -160,8 +160,10 @@ mod tests {
     // public stdin-EOF message. The durable closure is unchanged.
     // Private file provisioning adds a public RPC pair and two internal
     // supervisor-session command/result messages. None are durable roots.
+    // SupervisorMiddlewareService field 8 carries the gateway's post-quantum
+    // transport requirement in public configuration only.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "3a9dfff9818a2873c90403bd8d8a40e5d71324189d097f81a872479471b04ad9";
+        "0614b0b73e2abc24bb29f8ba089a78c1151964a37bbea351c46982aef1f58cfc";
     const DURABLE_SCHEMA_SHA256: &str =
         "d4dc7abdb91b919db1f7be0d4652e30cbfda86f3b2ed9b59d5de1f76a2bf691d";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
@@ -683,6 +685,19 @@ mod tests {
             assert!(public_closure.messages.contains(&name));
             assert!(!durable_closure.messages.contains(&name));
         }
+        let service = ".openshell.sandbox.v1.SupervisorMiddlewareService";
+        assert!(public_closure.messages.contains(service));
+        assert!(!durable_closure.messages.contains(service));
+        let field = index.messages[service]
+            .field
+            .iter()
+            .find(|f| f.number() == 8)
+            .unwrap();
+        assert_eq!(field.name(), "require_post_quantum_transport");
+        assert_eq!(
+            field.r#type(),
+            prost_types::field_descriptor_proto::Type::Bool
+        );
         let overlap_messages = public_closure
             .messages
             .intersection(&durable_closure.messages)

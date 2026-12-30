@@ -84,6 +84,29 @@ async fn edge_tunnel_addr(server: &str, token: &str) -> Result<SocketAddr> {
 pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
     let gateway = &config.gateway;
 
+    if matches!(config.auth, Some(AuthConfig::ManagedMtls)) {
+        if config.insecure_skip_verify {
+            return Err(SdkError::invalid_config(
+                "managed gateway requires certificate verification",
+            ));
+        }
+        let ca = config
+            .ca_cert
+            .as_deref()
+            .ok_or_else(|| SdkError::invalid_config("managed gateway requires its CA"))?;
+        let identity = config.client_identity.as_ref().ok_or_else(|| {
+            SdkError::invalid_config("managed gateway requires its client identity")
+        })?;
+        return openshell_core::gateway_transport::connect_tls(
+            gateway,
+            None,
+            ca,
+            Some((&identity.certificate, &identity.private_key)),
+        )
+        .await
+        .map_err(|error| SdkError::connect(error.to_string()));
+    }
+
     // Branch 1 — plaintext.
     if gateway.starts_with("http://") {
         return standard_endpoint(gateway.clone())?

@@ -21,8 +21,8 @@ tempfile = "3"
 tokio = { workspace = true }
 tracing = { workspace = true }
 
-[dev-dependencies]
-x509-parser = "0.16"
+rustls = { workspace = true }
+x509-parser = { version = "0.18.1", default-features = false }
 
 [lints]
 workspace = true

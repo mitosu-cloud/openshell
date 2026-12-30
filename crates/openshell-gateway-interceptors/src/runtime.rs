@@ -82,10 +82,11 @@ impl GatewayInterceptorRuntime {
     pub(crate) async fn build(
         configs: Vec<GatewayInterceptorConfig>,
         token_slots: Option<BTreeMap<String, BearerTokenSlot>>,
+        transport: crate::InterceptorTransport,
     ) -> Result<Self> {
         let codec = ProtoJsonCodec::openshell()?;
         let routes = routes::OpenShellRouteIndex::from_descriptor_pool(codec.descriptor_pool())?;
-        let plan = ExecutionPlan::load(configs, routes, token_slots).await?;
+        let plan = ExecutionPlan::load(configs, routes, token_slots, transport).await?;
         Ok(Self {
             plan: Arc::new(plan),
             codec,

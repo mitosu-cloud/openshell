@@ -22,8 +22,8 @@
 # messages to set up. Each one has to travel through the port-forward tunnel, so
 # the connection never finishes and the test times out. To avoid this, on
 # OpenShift the harness reaches the gateway through a normal network path: a
-# passthrough OpenShift Route, secured with mandatory mTLS
-# (ci/values-openshift-e2e.yaml).
+# passthrough OpenShift Route. User RPCs require a verified certificate or a
+# scoped credential (ci/values-openshift-e2e.yaml).
 #
 # Every OpenShift-specific branch below is gated on OPENSHIFT_DETECTED, so the
 # vanilla-Kubernetes path stays exactly the same.
@@ -799,13 +799,24 @@ configure_fixture_container_engine() {
   export CONTAINER_ENGINE="${selected_engine}"
 }
 
-# OpenShift only: extract the client mTLS material, wait for the passthrough
-# Route to serve mTLS, assert that a certless caller is rejected at the TLS
-# handshake, and register an mTLS CLI gateway pointing at the Route.
-#
-# Sets GATEWAY_NAME and GATEWAY_ENDPOINT on success. Returns non-zero on failure
-# (unreachable Route or a certless request that was NOT rejected — a security
-# hole). Reads OPENSHIFT_ROUTE_HOST and OPENSHIFT_PKI_DIR.
+# Probe a user RPC over the passthrough Route. A certificate-free TLS
+# connection can carry a scoped supervisor credential, so require the gateway
+# to refuse this RPC when the probe supplies neither form of authentication.
+openshift_user_rpc_status() {
+  local pki_dir=$1
+  shift
+  curl --disable --silent --show-error --fail --http2 --max-time 10 \
+    --cacert "${pki_dir}/ca.crt" "$@" \
+    --header 'content-type: application/grpc' --header 'te: trailers' \
+    --data-binary "@${pki_dir}/probe-request.bin" --output /dev/null --dump-header - \
+    "https://${OPENSHIFT_ROUTE_HOST}/openshell.v1.OpenShell/ListSandboxes" \
+    | tr -d '\r' \
+    | awk 'tolower($1) == "grpc-status:" { count++; status = $2 }
+           END { if (count != 1 || status !~ /^[0-9]+$/) exit 1; print status }'
+}
+
+# Extract the client mTLS material, verify both user outcomes and register
+# the authenticated CLI gateway. Sets GATEWAY_NAME and GATEWAY_ENDPOINT.
 openshift_register_route_gateway() {
   local pki_dir="${OPENSHIFT_PKI_DIR}"
 
@@ -820,54 +831,29 @@ openshift_register_route_gateway() {
   kctl -n "${NAMESPACE}" get secret openshell-client-tls \
     -o jsonpath='{.data.tls\.key}' | base64 -d >"${pki_dir}/client/tls.key"
 
-  # Wait until an mTLS request to the Route completes the TLS handshake. Helm
-  # --wait already made the gateway pod Ready; this only covers the short window
-  # while the OpenShift router loads the new Route.
-  echo "Waiting for Route https://${OPENSHIFT_ROUTE_HOST} to serve mTLS..."
-  local elapsed=0 timeout=180
+  # Empty list request scoped to the default workspace, framed for gRPC.
+  printf '\000\000\000\000\013\042\011\012\007default' > "${pki_dir}/probe-request.bin"
+  echo "Waiting for the Route to authorize a certificate-backed user RPC..."
+  local elapsed=0 timeout=180 status
   while [ "${elapsed}" -lt "${timeout}" ]; do
-    if curl -s --max-time 10 -o /dev/null \
-         --cacert "${pki_dir}/ca.crt" \
-         --cert "${pki_dir}/client/tls.crt" \
-         --key "${pki_dir}/client/tls.key" \
-         "https://${OPENSHIFT_ROUTE_HOST}/"; then
+    if status=$(openshift_user_rpc_status "${pki_dir}" \
+        --cert "${pki_dir}/client/tls.crt" --key "${pki_dir}/client/tls.key") \
+        && [ "${status}" = 0 ]; then
       break
     fi
     sleep 3
     elapsed=$((elapsed + 3))
   done
   if [ "${elapsed}" -ge "${timeout}" ]; then
-    echo "ERROR: Route ${OPENSHIFT_ROUTE_HOST} did not serve mTLS within ${timeout}s" >&2
+    echo "ERROR: Route did not authorize a certificate-backed user RPC" >&2
     return 1
   fi
 
-  # Security gate: a caller with no client certificate MUST be rejected during
-  # the TLS handshake (clientCaSecretName set + no OIDC => mTLS mandatory).
-  #
-  # Validate the server cert with --cacert (no -k) and inspect curl's exit code
-  # so an unrelated TLS/DNS/timeout failure is not silently accepted as "certless
-  # rejected". Only a handshake abort by the server (no client cert presented)
-  # counts as the expected rejection.
-  local certless_rc=0
-  curl -s --max-time 10 -o /dev/null \
-    --cacert "${pki_dir}/ca.crt" \
-    "https://${OPENSHIFT_ROUTE_HOST}/" || certless_rc=$?
-  case "${certless_rc}" in
-    0)
-      echo "ERROR: SECURITY HOLE — gateway accepted a certless request over the Route" >&2
-      return 1
-      ;;
-    35 | 56)
-      # 35 CURLE_SSL_CONNECT_ERROR / 56 CURLE_RECV_ERROR: the server aborted the
-      # TLS handshake because no client certificate was presented — the expected
-      # mTLS rejection.
-      echo "OK: Route reachable over mTLS; certless request rejected at TLS (curl ${certless_rc})."
-      ;;
-    *)
-      echo "ERROR: certless probe to ${OPENSHIFT_ROUTE_HOST} failed with curl exit ${certless_rc}, not a TLS client-auth rejection; cannot confirm mTLS is enforced" >&2
-      return 1
-      ;;
-  esac
+  if ! status=$(openshift_user_rpc_status "${pki_dir}") || [ "${status}" != 16 ]; then
+    echo "ERROR: Route did not return gRPC Unauthenticated for the credential-free user RPC" >&2
+    return 1
+  fi
+  echo "Verified certificate-backed user access and credential-free RPC refusal."
 
   GATEWAY_NAME="openshell-e2e-openshift"
   GATEWAY_ENDPOINT="https://${OPENSHIFT_ROUTE_HOST}"

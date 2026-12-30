@@ -567,6 +567,7 @@ impl ServerState {
         let replica_id = compute::lease::replica_id();
         compute.configure_ssh_identities(credentials.clone());
         let peer_endpoint = derive_peer_endpoint(&config);
+        let peer_routes = Arc::new(supervisor_session::PeerRouteCache::for_gateway(&config));
         let grpc_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
         let reflection_service = reflection::build_gateway_reflection_service(&config)
             .expect("compiled public gateway descriptors must be valid");
@@ -592,7 +593,7 @@ impl ServerState {
             config_delivery,
             replica_id,
             peer_endpoint,
-            peer_routes: Arc::new(supervisor_session::PeerRouteCache::default()),
+            peer_routes,
             service_upstreams: Arc::new(service_routing::ServiceUpstreamPool::default()),
             gateway_ring: Arc::new(std::sync::RwLock::new(gateway_ring::GatewayRing::default())),
             gateway_peers: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -628,13 +629,9 @@ fn derive_peer_endpoint(config: &Config) -> Option<String> {
         return None;
     }
 
-    let scheme = if config.tls.is_some() {
-        "https"
-    } else {
-        "http"
-    };
+    config.tls.as_ref()?;
     Some(format!(
-        "{scheme}://{pod}.{service}.{namespace}.svc.cluster.local:{port}",
+        "https://{pod}.{service}.{namespace}.svc.cluster.local:{port}",
         pod = pod_name.trim(),
         service = service.trim(),
         namespace = namespace.trim(),
@@ -642,25 +639,16 @@ fn derive_peer_endpoint(config: &Config) -> Option<String> {
     ))
 }
 
-/// Reject a plaintext peer endpoint on a gateway that serves TLS.
-///
-/// Peer relay traffic carries whole supervisor sessions between replicas. The
-/// chart renders a plaintext peer endpoint only when the gateway itself serves
+/// Validate this replica's advertised address before publishing it to other gateways.
 fn validate_peer_endpoint_scheme(config: &Config, peer_endpoint: &str) -> Result<()> {
-    if peer_endpoint.starts_with("https://") {
+    if supervisor_owner::dialable_peer_endpoint(peer_endpoint).is_some()
+        && (config.tls.is_none() || peer_endpoint.starts_with("https://"))
+    {
         return Ok(());
     }
-    if config.tls.is_some() {
-        return Err(Error::config(format!(
-            "gateway peer endpoint {peer_endpoint} is plaintext but this gateway serves TLS; \
-             set an https:// OPENSHELL_PEER_ENDPOINT so peer relay traffic is not downgraded"
-        )));
-    }
-    warn!(
-        peer_endpoint,
-        "gateway peer relay traffic is plaintext because this gateway does not serve TLS"
-    );
-    Ok(())
+    Err(Error::config(
+        "gateway replicas require HTTPS. A plaintext development listener can advertise numeric loopback only",
+    ))
 }
 
 /// Run the `OpenShell` server.
@@ -709,6 +697,20 @@ pub async fn bootstrap_state(
         legacy_compute_driver_env_seen: _,
     } = startup;
 
+    let require_post_quantum = config
+        .tls
+        .as_ref()
+        .is_some_and(|tls| tls.require_post_quantum);
+    let interceptor_transport =
+        openshell_gateway_interceptors::InterceptorTransport::from_gateway_policy(
+            require_post_quantum,
+        );
+    openshell_gateway_interceptors::validate_configs_with_transport(
+        &config.gateway_interceptors,
+        interceptor_transport,
+    )
+    .map_err(|error| Error::config(format!("gateway interceptor configuration failed: {error}")))?;
+
     auth::descriptor_authz::init()
         .map_err(|error| Error::config(format!("invalid gRPC authorization metadata: {error}")))?;
 
@@ -742,12 +744,24 @@ pub async fn bootstrap_state(
                 .supervisor
                 .middleware
                 .iter()
-                .map(openshell_core::proto::SupervisorMiddlewareService::try_from)
+                .map(|service| service.registration(require_post_quantum))
                 .collect::<std::result::Result<Vec<_>, _>>()
         })
         .transpose()
         .map_err(|error| Error::config(format!("middleware registration failed: {error}")))?
         .unwrap_or_default();
+    if require_post_quantum && !middleware_registrations.is_empty() {
+        if extension_jwt_issuer.is_none() {
+            return Err(Error::config(
+                "managed remote middleware requires gateway JWT signing",
+            ));
+        }
+        for registration in &middleware_registrations {
+            openshell_supervisor_middleware::validate_registration_config(registration).map_err(
+                |error| Error::config(format!("middleware registration failed: {error}")),
+            )?;
+        }
+    }
     let mut gateway_extension_credentials = Vec::new();
     let middleware_registry = Arc::new(
         if let Some(issuer) = extension_jwt_issuer.as_ref() {
@@ -842,7 +856,7 @@ pub async fn bootstrap_state(
             .as_ref()
             .and_then(|file| file.openshell.gateway.otlp.as_ref()),
     ));
-    let gateway_interceptors = if let Some(issuer) = extension_jwt_issuer.as_ref() {
+    let interceptor_tokens = if let Some(issuer) = extension_jwt_issuer.as_ref() {
         let mut slots = BTreeMap::new();
         for interceptor in &config.gateway_interceptors {
             let audience = interceptor.resolved_audience();
@@ -858,15 +872,21 @@ pub async fn bootstrap_state(
                 gateway_extension_credentials.push(credential);
             }
         }
-        openshell_gateway_interceptors::initialize_authenticated(
-            config.gateway_interceptors.clone(),
-            slots,
-        )
-        .await
+        Some(slots)
     } else {
-        openshell_gateway_interceptors::initialize(config.gateway_interceptors.clone()).await
-    }
-    .map_err(|e| Error::config(format!("gateway interceptor initialization failed: {e}")))?;
+        None
+    };
+    let gateway_interceptors = openshell_gateway_interceptors::initialize_with_transport(
+        config.gateway_interceptors.clone(),
+        interceptor_tokens,
+        interceptor_transport,
+    )
+    .await
+    .map_err(|error| {
+        Error::config(format!(
+            "gateway interceptor initialization failed: {error}"
+        ))
+    })?;
     // Push delivery needs the refresh to notice catalog changes, so only push
     // mode serves interceptor profiles from a cached snapshot.
     let provider_profile_sources = provider_profile_sources::ProviderProfileSources::from_config(
@@ -1150,15 +1170,7 @@ pub async fn serve(
 
     // Build TLS acceptor when TLS is configured; otherwise serve plaintext.
     let tls_acceptor = if let Some(tls) = &config.tls {
-        let acceptor = TlsAcceptor::from_files(
-            &tls.cert_path,
-            &tls.key_path,
-            tls.client_ca_path.as_deref(),
-            tls.require_client_auth,
-            tls.external_cert_path.as_deref(),
-            tls.external_key_path.as_deref(),
-            tls.external_server_names.clone(),
-        )?;
+        let acceptor = TlsAcceptor::from_config(tls)?;
 
         // Spawn file-watcher-based TLS certificate reload worker.
         // Watches parent directories of cert/key/CA files and atomically
@@ -2299,6 +2311,7 @@ mod tests {
             key_path: "/tmp/key.pem".into(),
             client_ca_path: None,
             require_client_auth: false,
+            require_post_quantum: false,
             external_cert_path: None,
             external_key_path: None,
             external_server_names: Vec::new(),
@@ -2321,10 +2334,11 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_peer_endpoint_is_allowed_on_a_plaintext_gateway() {
+    fn plaintext_gateway_can_only_advertise_loopback() {
         let config = Config::new(None);
         assert!(config.tls.is_none());
-        validate_peer_endpoint_scheme(&config, "http://10.0.0.1:8080").unwrap();
+        validate_peer_endpoint_scheme(&config, "http://127.0.0.1:8080").unwrap();
+        assert!(validate_peer_endpoint_scheme(&config, "http://10.0.0.1:8080").is_err());
     }
 
     static DETECTION_PROBE_ORDER: LazyLock<Mutex<Vec<&'static str>>> =

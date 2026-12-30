@@ -53,10 +53,17 @@ struct OwnerPayload {
 /// Only that gateway can serve such a session, so no peer should dial it.
 pub const LOCAL_OWNER_ENDPOINT_SCHEME: &str = "local://";
 
-/// `endpoint`, unless it is empty or a `local://` placeholder that no other
-/// replica can dial.
+/// Return an HTTPS peer address or a numeric loopback development address.
 pub fn dialable_peer_endpoint(endpoint: &str) -> Option<&str> {
-    (!endpoint.is_empty() && !endpoint.starts_with(LOCAL_OWNER_ENDPOINT_SCHEME)).then_some(endpoint)
+    let uri = endpoint.parse::<http::Uri>().ok()?;
+    let authority = uri.authority()?;
+    let origin = !authority.as_str().contains('@')
+        && uri.host().is_some()
+        && uri.path() == "/"
+        && uri.query().is_none();
+    let permitted = uri.scheme_str() == Some("https")
+        || openshell_core::gateway_transport::is_loopback_http_endpoint(endpoint);
+    (origin && permitted).then_some(endpoint)
 }
 
 #[derive(Debug, Clone)]

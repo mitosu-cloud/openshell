@@ -248,6 +248,10 @@ pub async fn handle_refresh_sandbox_token(
     request: Request<RefreshSandboxTokenRequest>,
 ) -> Result<Response<RefreshSandboxTokenResponse>, Status> {
     let requested_extension_services = request.get_ref().extension_service_names.clone();
+    let supports_post_quantum_middleware_transport = request
+        .metadata()
+        .get(openshell_core::middleware::POST_QUANTUM_MIDDLEWARE_HEADER)
+        .is_some_and(|value| value == "1");
     let principal = request
         .extensions()
         .get::<Principal>()
@@ -290,6 +294,7 @@ pub async fn handle_refresh_sandbox_token(
 
     let request_hash = crate::auth::sandbox_session::RefreshRequestHash::from_extension_services(
         &requested_extension_services,
+        supports_post_quantum_middleware_transport,
     )
     .map_err(|error| Status::internal(error.to_string()))?;
     let issued_at = current_unix_seconds();
@@ -366,6 +371,7 @@ pub async fn handle_refresh_sandbox_token(
             &sandbox,
             &requested_extension_services,
             &available,
+            supports_post_quantum_middleware_transport,
             successor.refresh_replay.as_ref(),
         )?
     };
@@ -426,6 +432,7 @@ fn mint_extension_credentials(
     sandbox: &SandboxPrincipal,
     requested_names: &[String],
     available_services: &[openshell_core::proto::SupervisorMiddlewareService],
+    supports_post_quantum_middleware_transport: bool,
     refresh_replay: Option<&crate::auth::sandbox_session::GatewayRefreshReplay>,
 ) -> Result<Vec<ExtensionServiceCredential>, Status> {
     if requested_names.len() > MAX_EXTENSION_CREDENTIALS_PER_REFRESH {
@@ -468,6 +475,11 @@ fn mint_extension_credentials(
                 return Err(Status::failed_precondition(format!(
                     "extension service '{name}' opted out of extension authentication; \
                      no credential is minted for it"
+                )));
+            }
+            if service.require_post_quantum_transport && !supports_post_quantum_middleware_transport {
+                return Err(Status::failed_precondition(format!(
+                    "extension service '{name}' requires a supervisor with post-quantum middleware transport"
                 )));
             }
             let audience = ExtensionAudience::new(service.audience.clone())
@@ -977,6 +989,7 @@ mod tests {
             &sandbox_a(),
             &["content-guard".to_string()],
             &available,
+            false,
             None,
         )
         .expect("selected service credential");
@@ -990,6 +1003,7 @@ mod tests {
             &sandbox_a(),
             &["attacker-chosen-audience".to_string()],
             &available,
+            false,
             None,
         )
         .expect_err("unselected name must be rejected");
@@ -1006,6 +1020,27 @@ mod tests {
         }
         assert!(!state.extension_mint_limiter.try_acquire("sandbox-a"));
         assert!(state.extension_mint_limiter.try_acquire("sandbox-b"));
+    }
+
+    #[tokio::test]
+    async fn managed_middleware_requires_supervisor_transport_support() {
+        let state = state_with_issuer().await;
+        let issuer = state.extension_jwt_issuer.as_deref().expect("issuer");
+        let available = [openshell_core::proto::SupervisorMiddlewareService {
+            name: "content-guard".into(),
+            audience: "urn:example:content-guard".into(),
+            require_post_quantum_transport: true,
+            ..Default::default()
+        }];
+        let names = ["content-guard".to_string()];
+        let denied =
+            mint_extension_credentials(issuer, &sandbox_a(), &names, &available, false, None)
+                .expect_err("supervisor without the required transport must not get a credential");
+        assert_eq!(denied.code(), tonic::Code::FailedPrecondition);
+        let allowed =
+            mint_extension_credentials(issuer, &sandbox_a(), &names, &available, true, None)
+                .expect("supervisor supporting the required transport can get a credential");
+        assert_eq!(allowed[0].service_name, "content-guard");
     }
 
     #[tokio::test]
@@ -1027,6 +1062,7 @@ mod tests {
             &sandbox_a(),
             &["legacy-guard".to_string()],
             &available,
+            false,
             None,
         )
         .expect_err("opted-out registration must not mint a credential");
@@ -1047,6 +1083,7 @@ mod tests {
             &sandbox_a(),
             &["content-guard".to_string(), "content-guard".to_string()],
             &available,
+            false,
             None,
         )
         .expect_err("duplicates must be rejected");

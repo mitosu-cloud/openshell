@@ -50,11 +50,7 @@ pub fn load(config: &GatewayJwtConfig) -> openshell_core::Result<LaunchSigningAu
         &config.gateway_id,
         config.token_ttl(),
     )
-    .map_err(|_| {
-        Error::config(
-            "invalid sandbox launch-signing bundle: expected Ed25519 private and public keys",
-        )
-    })?;
+    .map_err(|error| Error::config(format!("invalid sandbox launch-signing bundle: {error}")))?;
     let sandbox_session = SandboxSessionJwtAuthority::from_pem(
         &signing_pem,
         &public_pem,

@@ -25,6 +25,8 @@ pub enum TokenSlotError {
     InvalidToken,
     #[error("extension bearer token expiry must be a positive Unix timestamp in milliseconds")]
     InvalidExpiry,
+    #[error("cannot install a compatibility credential into a post-quantum middleware slot")]
+    TransportDowngrade,
 }
 
 impl BearerTokenSlot {

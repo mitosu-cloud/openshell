@@ -26,7 +26,7 @@ use tracing::{info, warn};
 
 use crate::profile_source::GatewayInterceptorProfileSource;
 use crate::routes::OpenShellRouteIndex;
-use crate::{ExtensionChannel, InterceptorError, Result};
+use crate::{ExtensionChannel, InterceptorError, InterceptorTransport, Result};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(500);
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1_048_576;
@@ -179,8 +179,9 @@ impl ExecutionPlan {
         mut configs: Vec<GatewayInterceptorConfig>,
         routes: OpenShellRouteIndex,
         token_slots: Option<BTreeMap<String, BearerTokenSlot>>,
+        transport: InterceptorTransport,
     ) -> Result<Self> {
-        validate_interceptor_configs(&configs)?;
+        validate_interceptor_configs(&configs, transport)?;
         validate_authenticated_slots(&configs, token_slots.as_ref())?;
         configs.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
 
@@ -189,7 +190,7 @@ impl ExecutionPlan {
         let mut negotiated_extensions = Vec::new();
 
         for config in configs {
-            let channel = connect_endpoint(&config).await?;
+            let channel = connect_endpoint(&config, transport).await?;
             let interceptor = match token_slots.as_ref() {
                 Some(_) if config.allow_insecure_transport => BearerTokenInterceptor::disabled(),
                 Some(slots) => slots
@@ -762,10 +763,16 @@ fn validate_service_config(config: &GatewayInterceptorConfig) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_interceptor_configs(configs: &[GatewayInterceptorConfig]) -> Result<()> {
+pub fn validate_interceptor_configs(
+    configs: &[GatewayInterceptorConfig],
+    transport: InterceptorTransport,
+) -> Result<()> {
     let mut names = BTreeSet::new();
     for config in configs {
         validate_service_config(config)?;
+        if transport == InterceptorTransport::PostQuantum {
+            validate_managed_endpoint(config)?;
+        }
         if !names.insert(config.name.clone()) {
             return Err(InterceptorError::Config(format!(
                 "duplicate interceptor instance name '{}'",
@@ -774,6 +781,29 @@ pub fn validate_interceptor_configs(configs: &[GatewayInterceptorConfig]) -> Res
         }
     }
     Ok(())
+}
+
+fn validate_managed_endpoint(config: &GatewayInterceptorConfig) -> Result<()> {
+    let endpoint = config.grpc_endpoint.trim();
+    let problem = if config.allow_insecure_transport {
+        "managed interceptors cannot set allow_insecure_transport"
+    } else if let Some(path) = endpoint.strip_prefix("unix://") {
+        if !std::path::Path::new(path).is_absolute() || config.tls_ca_cert_path.is_some() {
+            "a managed Unix endpoint requires an absolute path and no TLS CA"
+        } else {
+            return Ok(());
+        }
+    } else if !endpoint.starts_with("https://") {
+        "managed interceptors require an HTTPS or Unix endpoint"
+    } else if config.tls_ca_cert_path.is_none() {
+        "managed HTTPS requires tls_ca_cert_path for an ML-DSA-87 issuing CA"
+    } else {
+        return Ok(());
+    };
+    Err(InterceptorError::Config(format!(
+        "interceptor '{}': {problem}",
+        config.name
+    )))
 }
 
 fn normalize_binding(
@@ -946,8 +976,28 @@ pub fn parse_duration(value: &str) -> Result<Duration> {
     )))
 }
 
-async fn connect_endpoint(config: &GatewayInterceptorConfig) -> Result<tonic::transport::Channel> {
+async fn connect_endpoint(
+    config: &GatewayInterceptorConfig,
+    transport: InterceptorTransport,
+) -> Result<tonic::transport::Channel> {
     let endpoint = config.grpc_endpoint.trim();
+    if transport == InterceptorTransport::PostQuantum {
+        validate_managed_endpoint(config)?;
+    }
+    if transport == InterceptorTransport::PostQuantum
+        && let Some(path) = endpoint.strip_prefix("unix://")
+    {
+        return openshell_core::gateway_transport::connect_unix_same_uid(std::path::Path::new(
+            path,
+        ))
+        .await
+        .map_err(|error| {
+            InterceptorError::Transport(format!(
+                "connect managed interceptor '{}': {error:?}",
+                config.name
+            ))
+        });
+    }
     let mut channel_config = ExtensionChannelConfig::new(endpoint);
     if let Some(path) = &config.tls_ca_cert_path {
         let pem = tokio::fs::read(path).await.map_err(|error| {
@@ -957,6 +1007,16 @@ async fn connect_endpoint(config: &GatewayInterceptorConfig) -> Result<tonic::tr
                 path.display()
             ))
         })?;
+        if transport == InterceptorTransport::PostQuantum {
+            return openshell_core::gateway_transport::connect_tls(endpoint, None, &pem, None)
+                .await
+                .map_err(|error| {
+                    InterceptorError::Transport(format!(
+                        "connect managed interceptor '{}': {error:?}",
+                        config.name
+                    ))
+                });
+        }
         channel_config = channel_config.with_server_trust(ExtensionServerTrust::CustomCaPem(pem));
     }
     connect_channel(&channel_config).await.map_err(|error| {
@@ -1033,7 +1093,11 @@ mod tests {
             grpc_endpoint: "http://127.0.0.1:18081".to_string(),
             ..GatewayInterceptorConfig::default()
         };
-        let err = validate_interceptor_configs(&[config.clone(), config]).unwrap_err();
+        let err = validate_interceptor_configs(
+            &[config.clone(), config],
+            InterceptorTransport::Compatible,
+        )
+        .unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -1119,7 +1183,7 @@ mod tests {
             tls_ca_cert_path: Some(PathBuf::from("/definitely/missing/openshell-ca.pem")),
             ..GatewayInterceptorConfig::default()
         };
-        let error = connect_endpoint(&config)
+        let error = connect_endpoint(&config, InterceptorTransport::Compatible)
             .await
             .expect_err("missing CA must prevent connection");
         let message = error.to_string();

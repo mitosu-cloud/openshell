@@ -427,27 +427,11 @@ pub fn validate_client_tls(tls: &SandboxTlsClientConfig) -> Result<(), BackendEr
 }
 
 fn tls_client_config(tls: &SandboxTlsClientConfig) -> Result<rustls::ClientConfig, BackendError> {
-    openshell_crypto::tls::ensure_default_provider();
-    let certificates = rustls_pemfile::certs(&mut tls.trust_anchor_pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            BackendError::Descriptor(format!("parse boundary TLS CA certificate: {error}"))
-        })?;
-    if certificates.is_empty() {
-        return Err(BackendError::Descriptor(
-            "boundary TLS CA certificate PEM contains no certificates".to_string(),
-        ));
-    }
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in certificates {
-        roots.add(certificate).map_err(|error| {
-            BackendError::Descriptor(format!("load boundary TLS CA certificate: {error}"))
-        })?;
-    }
     let mut config =
-        openshell_crypto::tls::client_builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        openshell_core::gateway_transport::client_config(tls.trust_anchor_pem.as_bytes(), None)
+            .map_err(|error| {
+                BackendError::Descriptor(format!("configure boundary TLS: {error}"))
+            })?;
     config.alpn_protocols = vec![b"h2".to_vec()];
     Ok(config)
 }
@@ -3343,15 +3327,16 @@ mod tests {
     fn test_certificate_with_protocol_versions(
         protocol_versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> TestCertificate {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         openshell_crypto::tls::ensure_default_provider();
         let material =
             generate_sandbox_tls_material(test_session_id()).expect("generate test material");
-        let certificates = rustls_pemfile::certs(&mut material.certificate_chain_pem.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .expect("parse server certificate");
-        let private_key = rustls_pemfile::private_key(&mut material.private_key_pem.as_bytes())
-            .expect("parse server private key")
-            .expect("server private key");
+        let certificates =
+            CertificateDer::pem_reader_iter(material.certificate_chain_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse server certificate");
+        let private_key = PrivateKeyDer::from_pem_reader(material.private_key_pem.as_bytes())
+            .expect("parse server private key");
         let mut server_config =
             openshell_crypto::tls::server_builder_with_protocol_versions(protocol_versions)
                 .with_no_client_auth()
@@ -3825,6 +3810,19 @@ mod tests {
                 .is_err()
         );
         server.await.expect("TLS test server task");
+    }
+
+    #[test]
+    fn boundary_tls_rejects_a_classical_trust_anchor() {
+        let key = openshell_crypto::pki::generate_keypair_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = openshell_crypto::pki::self_signed(params, &key).unwrap();
+        let config = SandboxTlsClientConfig {
+            server_name: "sandbox.test".into(),
+            trust_anchor_pem: ca.pem(),
+        };
+        assert!(validate_client_tls(&config).is_err());
     }
 
     #[tokio::test]

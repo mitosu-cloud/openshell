@@ -3716,6 +3716,7 @@ mod tests {
         }
 
         fn legacy_sandbox_token(material: &openshell_bootstrap::jwt::JwtKeyMaterial) -> String {
+            openshell_crypto::install_jwt_provider();
             let claims = LegacySandboxClaims {
                 sub: "spiffe://openshell/sandbox/sandbox-a".to_string(),
                 iss: "openshell-gateway:test".to_string(),
@@ -3729,8 +3730,14 @@ mod tests {
             encode(
                 &header,
                 &claims,
-                &EncodingKey::from_ed_pem(material.signing_key_pem.as_bytes())
-                    .expect("signing key"),
+                &EncodingKey::from_ed_pem(
+                    openshell_crypto::pki::generate_jwt_keypair()
+                        .unwrap()
+                        .serialize_pem()
+                        .unwrap()
+                        .as_bytes(),
+                )
+                .expect("signing key"),
             )
             .expect("legacy token")
         }

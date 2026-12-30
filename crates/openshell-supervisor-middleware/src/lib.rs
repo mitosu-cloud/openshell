@@ -799,6 +799,16 @@ fn validate_registration(registration: &SupervisorMiddlewareService) -> Result<D
             registration.name
         ));
     }
+    if registration.require_post_quantum_transport
+        && (!registration.grpc_endpoint.starts_with("https://")
+            || registration.tls_ca_cert_pem.is_empty()
+            || registration.allow_insecure_transport)
+    {
+        return Err(miette!(
+            "managed middleware '{}' requires HTTPS with an enrolled ML-DSA-87 issuing CA and extension authentication",
+            registration.name
+        ));
+    }
     if registration.max_payload_bytes > MAX_MIDDLEWARE_PAYLOAD_BYTES as u64 {
         return Err(miette!(
             "middleware registration '{}' max_payload_bytes exceeds the platform maximum of {MAX_MIDDLEWARE_PAYLOAD_BYTES}",
@@ -1219,13 +1229,7 @@ impl MiddlewareRegistry {
                 .transpose()?;
             let authenticated = bearer.is_some();
             let service = MiddlewareDispatch::Grpc(
-                remote::GrpcMiddlewareService::connect(
-                    &registration.name,
-                    &registration.grpc_endpoint,
-                    &registration.tls_ca_cert_pem,
-                    bearer,
-                )
-                .await?,
+                remote::GrpcMiddlewareService::connect(&registration, bearer).await?,
             );
             let manifest = call_with_timeout(operator_timeout, "Describe", service.describe())
                 .await
@@ -4190,6 +4194,179 @@ mod tests {
             .expect("operator-capped evaluation outcome");
         assert!(!outcome.allowed);
         assert_eq!(outcome.reason, "middleware_failed: middleware_timeout");
+    }
+
+    #[tokio::test]
+    async fn managed_middleware_sends_requests_only_through_post_quantum_tls() {
+        use openshell_crypto::pki;
+        use rustls::crypto::aws_lc_rs::cipher_suite::{
+            TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384,
+        };
+        use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        let ca = pki::self_signed(params.clone(), &ca_key).unwrap();
+        let wrong_key = pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        let wrong_ca = pki::self_signed(params, &wrong_key).unwrap();
+        let key = pki::generate_keypair_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        let cert = pki::signed_by(
+            rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap(),
+            &key,
+            &ca,
+            &ca_key,
+        )
+        .unwrap();
+        for (group, cipher, host, root, accepted) in [
+            (
+                X25519MLKEM768,
+                TLS13_AES_256_GCM_SHA384,
+                "localhost",
+                &ca,
+                true,
+            ),
+            (X25519, TLS13_AES_256_GCM_SHA384, "localhost", &ca, false),
+            (
+                X25519MLKEM768,
+                TLS13_AES_128_GCM_SHA256,
+                "localhost",
+                &ca,
+                false,
+            ),
+            (
+                X25519MLKEM768,
+                TLS13_AES_256_GCM_SHA384,
+                "127.0.0.1",
+                &ca,
+                false,
+            ),
+            (
+                X25519MLKEM768,
+                TLS13_AES_256_GCM_SHA384,
+                "localhost",
+                &wrong_ca,
+                false,
+            ),
+        ] {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = vec![group];
+            provider.cipher_suites = vec![cipher];
+            let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der().unwrap())
+                        .into(),
+                )
+                .unwrap();
+            server.alpn_protocols = vec![b"h2".to_vec()];
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let observed = Arc::new(AtomicUsize::new(0));
+            let received = Arc::clone(&observed);
+            let peer = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                if let Ok(stream) = tokio_rustls::TlsAcceptor::from(Arc::new(server))
+                    .accept(socket)
+                    .await
+                {
+                    let incoming = tokio_stream::once(Ok::<_, std::io::Error>(stream))
+                        .chain(tokio_stream::pending());
+                    let service = SupervisorMiddlewareServer::with_interceptor(
+                        ScriptedService {
+                            manifest_name: "test/middleware".into(),
+                            max_body_bytes: 4096,
+                            result: allow_result(),
+                        },
+                        move |request: Request<()>| {
+                            received.fetch_add(1, Ordering::SeqCst);
+                            if request
+                                .metadata()
+                                .get("authorization")
+                                .is_some_and(|header| {
+                                    header == "Bearer middleware-transport-fixture"
+                                })
+                            {
+                                Ok(request)
+                            } else {
+                                Err(tonic::Status::unauthenticated("missing fixture credential"))
+                            }
+                        },
+                    );
+                    tonic::transport::Server::builder()
+                        .add_service(service)
+                        .serve_with_incoming(incoming)
+                        .await
+                        .unwrap();
+                }
+            });
+            let mut registration = external_registration(1024);
+            registration.grpc_endpoint = format!("https://{host}:{port}");
+            registration.tls_ca_cert_pem = root.pem().into_bytes();
+            registration.require_post_quantum_transport = true;
+            let credentials = HashMap::from([(
+                registration.name.clone(),
+                openshell_extension_core::BearerTokenSlot::new(
+                    "middleware-transport-fixture",
+                    i64::MAX,
+                )
+                .unwrap(),
+            )]);
+            let registry = MiddlewareRegistry::connect_services_authenticated(
+                Vec::new(),
+                vec![registration.clone()],
+                &credentials,
+            )
+            .await;
+            if accepted {
+                let registry = registry.unwrap();
+                let result = ChainRunner::from_registry(registry)
+                    .evaluate(
+                        &[ChainEntry {
+                            name: "guard".into(),
+                            implementation: registration.name,
+                            order: 0,
+                            config: prost_types::Struct::default(),
+                            on_error: OnError::FailClosed,
+                        }],
+                        input("fixture request"),
+                    )
+                    .await
+                    .unwrap();
+                assert!(result.allowed);
+                assert!(observed.load(Ordering::SeqCst) >= 2);
+            } else {
+                assert!(registry.is_err(), "{host} {group:?} {cipher:?}");
+                assert_eq!(observed.load(Ordering::SeqCst), 0);
+            }
+            peer.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_registration_requires_a_ca_and_an_extension_credential() {
+        let mut registration = external_registration(1024);
+        registration.require_post_quantum_transport = true;
+        assert!(validate_registration_config(&registration).is_err());
+        registration.grpc_endpoint = "https://localhost:1".into();
+        assert!(validate_registration_config(&registration).is_err());
+        registration.tls_ca_cert_pem = b"test CA".to_vec();
+        registration.allow_insecure_transport = true;
+        assert!(validate_registration_config(&registration).is_err());
+        registration.allow_insecure_transport = false;
+        let error = MiddlewareRegistry::connect_services(Vec::new(), vec![registration])
+            .await
+            .err()
+            .expect("an unauthenticated registry cannot connect a managed service");
+        assert!(
+            error
+                .to_string()
+                .contains("missing its extension credential")
+        );
     }
 
     #[tokio::test]

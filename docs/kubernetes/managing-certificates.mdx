@@ -18,7 +18,9 @@ The OpenShell gateway uses TLS for transport to sandbox supervisors. Supervisor 
 The rest of this page covers switching to cert-manager. The built-in mode requires no configuration.
 
 <Note>
-When `certManager.enabled=true`, cert-manager owns TLS certificate generation.
+The bundled cert-manager issuer uses ECDSA. Set `server.tls.requirePostQuantum=false`
+with `certManager.enabled=true` for a single-replica compatibility deployment.
+The default Helm profile uses the built-in ML-DSA-87 issuer.
 The chart still runs a JWT-only initialization hook because cert-manager does
 not create the sandbox JWT signing Secret required by the gateway. This
 cert-manager precedence applies even if `pkiInitJob.enabled` remains true.
@@ -52,6 +54,7 @@ helm upgrade --install openshell \
   oci://ghcr.io/nvidia/openshell/helm-chart \
   --version <version> \
   --namespace openshell \
+  --set server.tls.requirePostQuantum=false \
   --set certManager.enabled=true
 ```
 
@@ -73,6 +76,7 @@ helm upgrade --install openshell \
   oci://ghcr.io/nvidia/openshell/helm-chart \
   --version <version> \
   --namespace openshell \
+  --set server.tls.requirePostQuantum=false \
   --set certManager.enabled=true \
   --set certManager.serverIssuerRef.name=letsencrypt-prod \
   --set certManager.serverIssuerRef.kind=ClusterIssuer \

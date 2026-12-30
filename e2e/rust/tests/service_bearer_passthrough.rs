@@ -7,7 +7,6 @@
 //! `OpenShell` service.
 
 use std::fs::File;
-use std::io::BufReader;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -22,7 +21,7 @@ use hyper_util::rt::TokioIo;
 use openshell_e2e::harness::binary::openshell_cmd;
 use openshell_e2e::harness::sandbox::{E2E_WORKLOAD_IMAGE, SandboxGuard, unique_sandbox_name};
 use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -128,8 +127,7 @@ fn load_certificates(
 ) -> Result<Vec<CertificateDer<'static>>, String> {
     let file = File::open(path)
         .map_err(|error| format!("open {description} '{}': {error}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    rustls_pemfile::certs(&mut reader)
+    CertificateDer::pem_reader_iter(file)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("parse {description} '{}': {error}", path.display()))
 }
@@ -137,8 +135,9 @@ fn load_certificates(
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
     let file = File::open(path)
         .map_err(|error| format!("open client TLS key '{}': {error}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    rustls_pemfile::private_key(&mut reader)
+    PrivateKeyDer::pem_reader_iter(file)
+        .next()
+        .transpose()
         .map_err(|error| format!("parse client TLS key '{}': {error}", path.display()))?
         .ok_or_else(|| format!("client TLS key '{}' is empty", path.display()))
 }

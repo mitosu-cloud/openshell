@@ -17,6 +17,7 @@ const MIN_REFRESH_DELAY_MS: i64 = 1_000;
 #[derive(Clone)]
 struct Entry {
     slot: BearerTokenSlot,
+    require_post_quantum: bool,
     /// Wall-clock point after which this credential should be rotated. Derived
     /// once at install time because a slot records only its expiry, not the
     /// lifetime it was issued with.
@@ -63,22 +64,69 @@ impl ExtensionCredentialStore {
         expires_at_ms: i64,
         now_ms: i64,
     ) -> Result<BearerTokenSlot, TokenSlotError> {
+        self.install_for_transport(name, token, expires_at_ms, now_ms, false)
+    }
+
+    /// Install a credential only into a slot for its required transport.
+    pub fn install_for_transport(
+        &self,
+        name: &str,
+        token: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+        require_post_quantum: bool,
+    ) -> Result<BearerTokenSlot, TokenSlotError> {
         let refresh_after_ms = refresh_deadline_ms(expires_at_ms, now_ms);
         let mut slots = self.write();
         if let Some(entry) = slots.get_mut(name) {
-            entry.slot.update(token, expires_at_ms)?;
-            entry.refresh_after_ms = refresh_after_ms;
-            return Ok(entry.slot.clone());
+            if entry.require_post_quantum && !require_post_quantum {
+                return Err(TokenSlotError::TransportDowngrade);
+            }
+            if entry.require_post_quantum == require_post_quantum {
+                entry.slot.update(token, expires_at_ms)?;
+                entry.refresh_after_ms = refresh_after_ms;
+                return Ok(entry.slot.clone());
+            }
         }
         let slot = BearerTokenSlot::new(token, expires_at_ms)?;
-        slots.insert(
+        let replaced = slots.insert(
             name.to_string(),
             Entry {
                 slot: slot.clone(),
+                require_post_quantum,
                 refresh_after_ms,
             },
         );
+        if let Some(entry) = replaced {
+            entry.slot.clear();
+        }
         Ok(slot)
+    }
+
+    /// Revoke any previous compatibility slot before requesting a managed token.
+    pub fn require_post_quantum(&self, name: &str) {
+        let mut slots = self.write();
+        let entry = slots.entry(name.to_string()).or_insert_with(|| Entry {
+            slot: BearerTokenSlot::empty(),
+            require_post_quantum: true,
+            refresh_after_ms: 0,
+        });
+        if !entry.require_post_quantum {
+            entry.slot.clear();
+            entry.slot = BearerTokenSlot::empty();
+            entry.require_post_quantum = true;
+            entry.refresh_after_ms = 0;
+        }
+    }
+
+    /// Snapshot the required profile alongside names for retrying renewal
+    /// when the separate configuration poll is unavailable.
+    #[must_use]
+    pub fn registered_transports(&self) -> Vec<(String, bool)> {
+        self.read()
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.require_post_quantum))
+            .collect()
     }
 
     #[must_use]
@@ -188,6 +236,42 @@ mod tests {
     use std::time::Duration;
 
     use tonic::service::Interceptor;
+
+    #[test]
+    fn managed_upgrade_revokes_the_old_slot_and_rejects_a_late_compatibility_refresh() {
+        let store = ExtensionCredentialStore::new();
+        let compatibility = store
+            .install("guard", "compatibility", FAR_FUTURE_MS, NOW)
+            .unwrap();
+        store.require_post_quantum("guard");
+        assert!(
+            compatibility
+                .interceptor()
+                .call(tonic::Request::new(()))
+                .is_err()
+        );
+        assert_eq!(store.registered_transports(), vec![("guard".into(), true)]);
+        assert!(store.needs_refresh(&["guard".into()], NOW));
+        assert!(matches!(
+            store.install("guard", "late-compatibility", FAR_FUTURE_MS, NOW),
+            Err(TokenSlotError::TransportDowngrade)
+        ));
+
+        let managed = store
+            .install_for_transport("guard", "managed", FAR_FUTURE_MS, NOW, true)
+            .unwrap();
+        assert!(
+            compatibility
+                .interceptor()
+                .call(tonic::Request::new(()))
+                .is_err()
+        );
+        let request = managed.interceptor().call(tonic::Request::new(())).unwrap();
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            "Bearer managed"
+        );
+    }
 
     use super::*;
 

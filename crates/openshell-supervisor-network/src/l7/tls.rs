@@ -12,9 +12,9 @@ use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use openshell_crypto::pki::KeyPair;
 use rcgen::{CertificateParams, DnType, IsCa, KeyUsagePurpose};
 use rustls::ClientConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use std::collections::HashMap;
-use std::io::{BufReader, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -105,7 +105,7 @@ impl SandboxCa {
         let ca_key = KeyPair::from_pem(private_key_pem)
             .into_diagnostic()
             .wrap_err("parse proxy CA private key")?;
-        let certificates = rustls_pemfile::certs(&mut certificate_pem.as_bytes())
+        let certificates = CertificateDer::pem_reader_iter(certificate_pem.as_bytes())
             .collect::<std::result::Result<Vec<_>, _>>()
             .into_diagnostic()
             .wrap_err("parse proxy CA certificate")?;
@@ -114,7 +114,9 @@ impl SandboxCa {
                 "proxy CA certificate file must contain exactly one certificate"
             ));
         }
-        let private_key = rustls_pemfile::private_key(&mut private_key_pem.as_bytes())
+        let private_key = PrivateKeyDer::pem_reader_iter(private_key_pem.as_bytes())
+            .next()
+            .transpose()
             .into_diagnostic()
             .wrap_err("parse proxy CA private key")?
             .ok_or_else(|| miette!("proxy CA private key file contains no private key"))?;
@@ -427,11 +429,8 @@ fn load_pem_certs_into_store(
     if pem_data.is_empty() {
         return (0, 0);
     }
-    let mut reader = BufReader::new(pem_data.as_bytes());
-    // Collect all results so we can count PEM blocks that fail base64
-    // decoding — rustls_pemfile::certs silently drops those, so without
-    // this they wouldn't be reflected in the `ignored` count.
-    let all_results: Vec<_> = rustls_pemfile::certs(&mut reader).collect();
+    // Count PEM decoding failures alongside rejected certificate bodies.
+    let all_results: Vec<_> = CertificateDer::pem_reader_iter(pem_data.as_bytes()).collect();
     let pem_errors = all_results.iter().filter(|r| r.is_err()).count();
     let certs: Vec<CertificateDer<'static>> =
         all_results.into_iter().filter_map(Result::ok).collect();
@@ -459,8 +458,7 @@ pub fn read_system_ca_bundle() -> String {
 /// Parse PEM certificates from a file into DER-encoded certificates.
 pub fn parse_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let file = std::fs::File::open(path).into_diagnostic()?;
-    let mut reader = BufReader::new(file);
-    rustls_pemfile::certs(&mut reader)
+    CertificateDer::pem_reader_iter(file)
         .collect::<std::result::Result<Vec<_>, _>>()
         .into_diagnostic()
 }
@@ -734,9 +732,8 @@ mod tests {
         assert!(bundle_pem.contains(ca.cert_pem()));
 
         // Bundle should be parseable as PEM certificates
-        let mut reader = BufReader::new(bundle_pem.as_bytes());
         assert!(
-            rustls_pemfile::certs(&mut reader).any(|r| r.is_ok()),
+            CertificateDer::pem_reader_iter(bundle_pem.as_bytes()).any(|r| r.is_ok()),
             "bundle should contain at least one cert",
         );
     }
@@ -772,10 +769,7 @@ mod tests {
 
         assert_eq!(loaded.cert_pem(), certificate);
         assert_eq!(loaded.private_key_pem().unwrap(), private_key);
-        let original_der = rustls_pemfile::certs(&mut certificate.as_bytes())
-            .next()
-            .unwrap()
-            .unwrap();
+        let original_der = CertificateDer::from_pem_reader(certificate.as_bytes()).unwrap();
         let leaf = CertCache::new(loaded).get_or_generate("localhost").unwrap();
         assert_eq!(leaf.cert_chain[1], original_der);
         let mut roots = rustls::RootCertStore::empty();

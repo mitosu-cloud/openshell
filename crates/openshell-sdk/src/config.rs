@@ -24,6 +24,8 @@ use std::sync::Arc;
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum AuthConfig {
+    /// Pinned ML-DSA-87 mutual authentication over hybrid TLS 1.3.
+    ManagedMtls,
     /// Cloudflare Access JWT — routes through the edge WebSocket tunnel.
     EdgeJwt(String),
     /// OIDC bearer token — direct HTTPS, `authorization` header.
