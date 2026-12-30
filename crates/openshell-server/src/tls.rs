@@ -113,7 +113,7 @@ impl TlsAcceptor {
         tokio_rustls::TlsAcceptor::from(self.config.load_full())
     }
 
-    /// Spawn a background worker that watches the parent directories of the
+    /// Spawn a background worker that watches the configured
     /// cert, key, and CA files and calls [`reload`](Self::reload) when changes
     /// are detected.
     ///
@@ -135,56 +135,51 @@ impl TlsAcceptor {
 
         let this = self.clone();
 
-        // Collect unique parent directories to watch.
-        let cert_dir = self
-            .files
-            .cert_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."));
-        let key_dir = self
-            .files
-            .key_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."));
-        let mut dirs = vec![cert_dir.to_path_buf()];
-        if key_dir != cert_dir {
-            dirs.push(key_dir.to_path_buf());
-        }
-        if let Some(ref ca) = self.files.client_ca_path {
-            let ca_dir = ca.parent().unwrap_or_else(|| Path::new("."));
-            if !dirs.contains(&ca_dir.to_path_buf()) {
-                dirs.push(ca_dir.to_path_buf());
-            }
-        }
-        if let Some(ref ext_cert) = self.files.external_cert_path {
-            let ext_dir = ext_cert.parent().unwrap_or_else(|| Path::new("."));
-            if !dirs.contains(&ext_dir.to_path_buf()) {
-                dirs.push(ext_dir.to_path_buf());
-            }
-        }
-        if let Some(ref ext_key) = self.files.external_key_path {
-            let ext_dir = ext_key.parent().unwrap_or_else(|| Path::new("."));
-            if !dirs.contains(&ext_dir.to_path_buf()) {
-                dirs.push(ext_dir.to_path_buf());
-            }
+        let mut paths = std::collections::BTreeSet::new();
+        for file in [
+            Some(&self.files.cert_path),
+            Some(&self.files.key_path),
+            self.files.client_ca_path.as_ref(),
+            self.files.external_cert_path.as_ref(),
+            self.files.external_key_path.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // Poll just these files on macOS. Other platforms watch their
+            // parents so atomic replacements do not invalidate the watch.
+            #[cfg(target_os = "macos")]
+            let target = file.as_path();
+            #[cfg(not(target_os = "macos"))]
+            let target = file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            paths.insert(target.to_path_buf());
         }
 
         let debounce = Duration::from_secs(1);
-
         tokio::spawn(async move {
             let (tx, mut rx) = mpsc::unbounded_channel();
-
-            // recommended_watcher runs its own thread; we bridge events into
-            // the tokio runtime via the unbounded mpsc channel.
-            let mut watcher = match notify::recommended_watcher(
-                move |res: std::result::Result<Event, notify::Error>| {
-                    if let Ok(event) = res
-                        && matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_))
-                    {
-                        let _ = tx.send(());
-                    }
-                },
-            ) {
+            let on_event = move |res: notify::Result<Event>| {
+                if let Ok(event) = res
+                    && matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_))
+                {
+                    let _ = tx.send(());
+                }
+            };
+            // FSEvents can miss a rotation under load. Compare contents as
+            // two different certificates can share the same modification time.
+            #[cfg(target_os = "macos")]
+            let watcher = notify::PollWatcher::new(
+                on_event,
+                notify::Config::default()
+                    .with_poll_interval(Duration::from_millis(500))
+                    .with_compare_contents(true),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let watcher = notify::recommended_watcher(on_event);
+            let mut watcher = match watcher {
                 Ok(w) => w,
                 Err(e) => {
                     warn!(error = %e, "Failed to start TLS cert file watcher, hot-reload disabled");
@@ -192,14 +187,14 @@ impl TlsAcceptor {
                 }
             };
 
-            for dir in &dirs {
-                if let Err(e) = watcher.watch(dir, RecursiveMode::NonRecursive) {
-                    warn!(error = %e, dir = %dir.display(), "Failed to watch TLS cert directory, hot-reload disabled");
+            for path in &paths {
+                if let Err(e) = watcher.watch(path, RecursiveMode::NonRecursive) {
+                    warn!(error = %e, path = %path.display(), "Failed to watch TLS certificate path, hot-reload disabled");
                     return;
                 }
             }
 
-            info!(?dirs, "TLS certificate file watcher started");
+            info!(?paths, "TLS certificate file watcher started");
 
             // Event loop with manual debounce.
             // When the watcher fires, we drain any follow-up events that
@@ -973,6 +968,112 @@ mod tests {
             .expect("reload worker should not panic");
     }
 
+    async fn wait_for_active_watcher(acceptor: &TlsAcceptor) {
+        // Verify a real reload with harmless PEM whitespace before rotating
+        // keys. Keep startup separate from the deadline for the rotation.
+        let initial = acceptor.config.load_full();
+        let path = &acceptor.files.cert_path;
+        let mut pem = std::fs::read(path).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while Arc::ptr_eq(&initial, &acceptor.config.load_full()) {
+                pem.push(b'\n');
+                std::fs::write(path, &pem).unwrap();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await
+        .expect("TLS watcher did not process a startup probe");
+    }
+
+    #[tokio::test]
+    async fn managed_gateway_rotates_server_and_client_trust_on_disk() {
+        use openshell_bootstrap::pki::{PkiBundle, generate_pki};
+        use openshell_crypto::tls::{gateway_provider, with_gateway_server_roots};
+        use rustls::pki_types::ServerName;
+
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let files = TlsConfig {
+            cert_path: dir.join("cert"),
+            key_path: dir.join("key"),
+            client_ca_path: Some(dir.join("ca")),
+            require_client_auth: true,
+            require_post_quantum: true,
+            external_cert_path: None,
+            external_key_path: None,
+            external_server_names: Vec::new(),
+        };
+        let install = |bundle: &PkiBundle| {
+            write_test_file(dir, "cert", bundle.server_cert_pem.as_bytes());
+            write_test_file(dir, "key", bundle.server_key_pem.as_bytes());
+            write_test_file(dir, "ca", bundle.ca_cert_pem.as_bytes());
+        };
+        let original = generate_pki(&[]).unwrap();
+        let replacement = generate_pki(&[]).unwrap();
+        install(&original);
+        let listener = TlsAcceptor::from_config(&files).unwrap();
+        let (shutdown, rx) = watch::channel(false);
+        let worker = listener.spawn_reload_worker(rx);
+        wait_for_active_watcher(&listener).await;
+
+        let connect = async |server: &PkiBundle, device: &PkiBundle, authorized: bool| {
+            let mut roots = rustls::RootCertStore::empty();
+            let ca = CertificateDer::from_pem_slice(server.ca_cert_pem.as_bytes()).unwrap();
+            roots.add(ca).unwrap();
+            let builder = rustls::ClientConfig::builder_with_provider(gateway_provider().unwrap())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap();
+            let cert = CertificateDer::from_pem_slice(device.client_cert_pem.as_bytes()).unwrap();
+            let key = PrivateKeyDer::from_pem_slice(device.client_key_pem.as_bytes()).unwrap();
+            let config = with_gateway_server_roots(builder, roots)
+                .unwrap()
+                .with_client_auth_cert(vec![cert], key)
+                .unwrap();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let acceptor = listener.acceptor();
+            let (incoming, outgoing) = tokio::io::duplex(65536);
+            let (accepted, connected) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    acceptor.accept(incoming),
+                    connector.connect(ServerName::try_from("localhost").unwrap(), outgoing),
+                )
+            })
+            .await
+            .unwrap();
+            let tls = connected.expect("client must authenticate the current server");
+            let session = &tls.get_ref().1;
+            let leaf = CertificateDer::from_pem_slice(server.server_cert_pem.as_bytes()).unwrap();
+            assert_eq!(session.peer_certificates().unwrap()[0], leaf);
+            assert_eq!(session.handshake_kind(), Some(rustls::HandshakeKind::Full));
+            assert_eq!(
+                session.negotiated_key_exchange_group().unwrap().name(),
+                rustls::NamedGroup::X25519MLKEM768
+            );
+            assert_eq!(
+                session.negotiated_cipher_suite().unwrap().suite(),
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+            );
+            assert_eq!(accepted.is_ok(), authorized);
+        };
+        connect(&original, &original, true).await;
+        let previous = listener.config.load_full();
+        install(&replacement);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::ptr_eq(&previous, &listener.config.load_full()) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("TLS watcher did not load the replacement credentials");
+        connect(&replacement, &replacement, true).await;
+        connect(&replacement, &original, false).await;
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn test_reload_worker_detects_file_change() {
         let dir = tempfile::tempdir().expect("failed to create tempdir");
@@ -991,8 +1092,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = acceptor.spawn_reload_worker(shutdown_rx);
 
-        // Give the watcher time to start
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_active_watcher(&acceptor).await;
 
         // Capture the original cert DER so we can distinguish a stale
         // handshake from a genuinely reloaded config.
